@@ -7,6 +7,7 @@ add_executable(auralyze_tests
     test_autoeq_parser.cpp
     test_crossfeed.cpp
     test_limiter.cpp
+    test_engine.cpp
 )
 
 target_link_libraries(auralyze_tests
