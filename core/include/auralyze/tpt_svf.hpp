@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <span>
 
@@ -40,6 +41,10 @@ struct SvfCoefficients
 
 [[nodiscard]] SvfCoefficients compute_svf_coefficients(double sample_rate,
                                                        const FilterParams& params) noexcept;
+
+[[nodiscard]] std::complex<double> evaluate_svf_response(double sample_rate,
+                                                         const FilterParams& params,
+                                                         double freq_hz) noexcept;
 
 /**
  * @brief Single-channel 64-bit Cytomic Topology-Preserving Transform (TPT)

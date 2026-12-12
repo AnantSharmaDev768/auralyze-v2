@@ -7,11 +7,24 @@
 namespace auralyze
 {
 
-SvfCoefficients compute_svf_coefficients(double sample_rate, const FilterParams& params) noexcept
+namespace
+{
+
+struct SvfDesign
+{
+    double g = 0.0;
+    double k = 0.0;
+    double m0 = 1.0;
+    double m1 = 0.0;
+    double m2 = 0.0;
+    bool bypass = true;
+};
+
+SvfDesign build_svf_design(double sample_rate, const FilterParams& params) noexcept
 {
     if (!std::isfinite(sample_rate) || sample_rate <= 0.0 || params.type == FilterType::Bypass)
     {
-        return SvfCoefficients{0.0, 0.0, 0.0, 1.0, 0.0, 0.0};
+        return SvfDesign{};
     }
 
     const double safe_freq = std::isfinite(params.freq_hz) ? params.freq_hz : 1000.0;
@@ -26,71 +39,110 @@ SvfCoefficients compute_svf_coefficients(double sample_rate, const FilterParams&
     const double A = std::pow(10.0, gain_db / 40.0);
     const double g0 = std::tan(std::numbers::pi * freq_hz / sample_rate);
 
-    double g = g0;
-    double k = 1.0 / q;
-    SvfCoefficients c{};
+    SvfDesign d{};
+    d.g = g0;
+    d.k = 1.0 / q;
+    d.bypass = false;
 
     switch (params.type)
     {
     case FilterType::Bypass:
-        return c;
+        d.bypass = true;
+        return d;
 
     case FilterType::LowPass:
-        c.m0 = 0.0;
-        c.m1 = 0.0;
-        c.m2 = 1.0;
+        d.m0 = 0.0;
+        d.m1 = 0.0;
+        d.m2 = 1.0;
         break;
 
     case FilterType::HighPass:
-        c.m0 = 1.0;
-        c.m1 = -k;
-        c.m2 = -1.0;
+        d.m0 = 1.0;
+        d.m1 = -d.k;
+        d.m2 = -1.0;
         break;
 
     case FilterType::BandPass:
-        c.m0 = 0.0;
-        c.m1 = k;
-        c.m2 = 0.0;
+        d.m0 = 0.0;
+        d.m1 = d.k;
+        d.m2 = 0.0;
         break;
 
     case FilterType::Notch:
-        c.m0 = 1.0;
-        c.m1 = -k;
-        c.m2 = 0.0;
+        d.m0 = 1.0;
+        d.m1 = -d.k;
+        d.m2 = 0.0;
         break;
 
     case FilterType::AllPass:
-        c.m0 = 1.0;
-        c.m1 = -2.0 * k;
-        c.m2 = 0.0;
+        d.m0 = 1.0;
+        d.m1 = -2.0 * d.k;
+        d.m2 = 0.0;
         break;
 
     case FilterType::Bell:
-        k = 1.0 / (q * A);
-        c.m0 = 1.0;
-        c.m1 = k * (A * A - 1.0);
-        c.m2 = 0.0;
+        d.k = 1.0 / (q * A);
+        d.m0 = 1.0;
+        d.m1 = d.k * (A * A - 1.0);
+        d.m2 = 0.0;
         break;
 
     case FilterType::LowShelf:
-        g = g0 / std::sqrt(A);
-        c.m0 = 1.0;
-        c.m1 = k * (A - 1.0);
-        c.m2 = A * A - 1.0;
+        d.g = g0 / std::sqrt(A);
+        d.m0 = 1.0;
+        d.m1 = d.k * (A - 1.0);
+        d.m2 = A * A - 1.0;
         break;
 
     case FilterType::HighShelf:
-        g = g0 * std::sqrt(A);
-        c.m0 = A * A;
-        c.m1 = k * (1.0 - A) * A;
-        c.m2 = 1.0 - A * A;
+        d.g = g0 * std::sqrt(A);
+        d.m0 = A * A;
+        d.m1 = d.k * (1.0 - A) * A;
+        d.m2 = 1.0 - A * A;
         break;
     }
 
-    c.a1 = 1.0 / (1.0 + g * (g + k));
-    c.a2 = g * c.a1;
-    c.a3 = g * c.a2;
+    return d;
+}
+
+} // namespace
+
+SvfCoefficients compute_svf_coefficients(double sample_rate, const FilterParams& params) noexcept
+{
+    const SvfDesign d = build_svf_design(sample_rate, params);
+    if (d.bypass)
+    {
+        return SvfCoefficients{0.0, 0.0, 0.0, 1.0, 0.0, 0.0};
+    }
+
+    SvfCoefficients c{};
+    c.m0 = d.m0;
+    c.m1 = d.m1;
+    c.m2 = d.m2;
+    c.a1 = 1.0 / (1.0 + d.g * (d.g + d.k));
+    c.a2 = d.g * c.a1;
+    c.a3 = d.g * c.a2;
     return c;
+}
+
+std::complex<double> evaluate_svf_response(double sample_rate,
+                                           const FilterParams& params,
+                                           double freq_hz) noexcept
+{
+    if (!std::isfinite(sample_rate) || sample_rate <= 0.0 || !std::isfinite(freq_hz))
+    {
+        return std::complex<double>{1.0, 0.0};
+    }
+
+    const SvfDesign d = build_svf_design(sample_rate, params);
+    if (d.bypass || d.g <= 0.0)
+    {
+        return std::complex<double>{1.0, 0.0};
+    }
+
+    const double clamped_freq = std::clamp(freq_hz, 0.0, 0.4999 * sample_rate);
+    const std::complex<double> u{0.0, std::tan(std::numbers::pi * clamped_freq / sample_rate) / d.g};
+    return d.m0 + (d.m1 * u + d.m2) / (u * u + d.k * u + 1.0);
 }
 
 void TptSvf::process_block(std::span<float> samples) noexcept
