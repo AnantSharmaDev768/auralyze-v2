@@ -4,6 +4,7 @@ add_library(auralyze_core STATIC
     src/parametric_eq.cpp
     src/autoeq_parser.cpp
     src/crossfeed.cpp
+    src/limiter.cpp
 )
 
 add_library(auralyze::core ALIAS auralyze_core)
