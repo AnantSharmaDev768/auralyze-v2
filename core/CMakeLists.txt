@@ -3,6 +3,7 @@ add_library(auralyze_core STATIC
     src/tpt_svf.cpp
     src/parametric_eq.cpp
     src/autoeq_parser.cpp
+    src/crossfeed.cpp
 )
 
 add_library(auralyze::core ALIAS auralyze_core)
