@@ -1,5 +1,6 @@
 add_library(auralyze_core STATIC
     src/version.cpp
+    src/tpt_svf.cpp
 )
 
 add_library(auralyze::core ALIAS auralyze_core)

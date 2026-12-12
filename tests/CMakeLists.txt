@@ -2,6 +2,7 @@ add_executable(auralyze_tests
     test_primitives.cpp
     test_spsc_queue.cpp
     test_parameter_smoother.cpp
+    test_tpt_svf.cpp
 )
 
 target_link_libraries(auralyze_tests
