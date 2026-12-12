@@ -1,0 +1,18 @@
+add_executable(auralyze_tests
+    test_primitives.cpp
+)
+
+target_link_libraries(auralyze_tests
+    PRIVATE
+        auralyze::core
+        GTest::gtest_main
+)
+
+target_compile_options(auralyze_tests
+    PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic -Werror>
+)
+
+include(GoogleTest)
+gtest_discover_tests(auralyze_tests)

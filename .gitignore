@@ -1,0 +1,34 @@
+# Build directories
+build/
+out/
+x64/
+Debug/
+Release/
+RelWithDebInfo/
+MinSizeRel/
+
+# Visual Studio / MSVC IDE & temp artifacts
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.exe
+*.dll
+*.lib
+*.exp
+*.tlog
+*.lastbuildstate
+*.log
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.dir/
+
+# CMake generated artifacts
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Testing/
+.cache/
