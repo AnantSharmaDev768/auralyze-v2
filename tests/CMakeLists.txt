@@ -24,3 +24,15 @@ target_compile_options(auralyze_tests
 
 include(GoogleTest)
 gtest_discover_tests(auralyze_tests)
+
+if(TARGET auralyze_cli)
+    target_sources(auralyze_tests PRIVATE test_cli_e2e.cpp)
+    target_compile_definitions(auralyze_tests PRIVATE
+        AURALYZE_CLI_PATH="$<TARGET_FILE:auralyze_cli>"
+    )
+    add_test(
+        NAME CliBenchSmokeTest
+        COMMAND $<TARGET_FILE:auralyze_cli> bench --seconds 2
+    )
+endif()
+
