@@ -1,5 +1,6 @@
 add_executable(auralyze_tests
     test_primitives.cpp
+    test_spsc_queue.cpp
 )
 
 target_link_libraries(auralyze_tests
