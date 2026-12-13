@@ -154,6 +154,21 @@ void duplex_audio_callback(ma_device* device,
 
     (void)auralyze_process_f32_interleaved(state->handle, out_f32, 2, frame_count);
 
+    float mono_chunk[256]{};
+    ma_uint32 offset = 0;
+    while (offset < frame_count)
+    {
+        const ma_uint32 chunk_frames = std::min<ma_uint32>(frame_count - offset, 256u);
+        const float* src = out_f32 + static_cast<std::size_t>(offset) * 2u;
+        for (ma_uint32 i = 0; i < chunk_frames; ++i)
+        {
+            const std::size_t idx = static_cast<std::size_t>(i) * 2u;
+            mono_chunk[i] = 0.5f * (src[idx] + src[idx + 1u]);
+        }
+        state->ipc.publish_mono_audio(mono_chunk, static_cast<std::size_t>(chunk_frames));
+        offset += chunk_frames;
+    }
+
     state->telemetry_frame_accum += frame_count;
     if (state->telemetry_frame_accum >= state->telemetry_interval_frames)
     {
@@ -452,7 +467,7 @@ void print_usage()
         "  auralyze_bridge --list\n"
         "  auralyze_bridge --self-test\n"
         "  auralyze_bridge --in <index|substring> --out <index|substring> "
-        "[--sr 48000] [--period-ms 10] [--ipc Local\\AuralyzeV2ControlV1]\n",
+        "[--sr 48000] [--period-ms 10] [--ipc Local\\AuralyzeV2ControlV2]\n",
         auralyze_version_string());
 }
 

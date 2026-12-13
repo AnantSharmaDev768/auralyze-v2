@@ -101,6 +101,8 @@ public:
     [[nodiscard]] bool sync_to_bridge() const noexcept { return sync_to_bridge_; }
     [[nodiscard]] bool bridge_active() const noexcept;
     [[nodiscard]] EngineTelemetry active_telemetry() const noexcept;
+    void pump_bridge_spectrum() noexcept;
+    [[nodiscard]] double spectrum_sample_rate() const noexcept;
 
     [[nodiscard]] double sample_rate() const noexcept { return sample_rate_; }
     [[nodiscard]] bool master_bypass() const noexcept { return master_bypass_; }
@@ -145,6 +147,8 @@ private:
     bool sync_to_bridge_{true};
 #if defined(AURALYZE_HAS_IPC)
     auralyze::ipc::SharedControlChannel ipc_channel_{};
+    std::uint64_t bridge_audio_read_pos_{0};
+    std::array<float, 4096> bridge_audio_scratch_{};
 #endif
 
     PreferenceCalibrator calibrator_{};

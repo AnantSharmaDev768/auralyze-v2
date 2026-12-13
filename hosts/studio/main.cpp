@@ -343,7 +343,8 @@ int main()
     {
         glfwPollEvents();
 
-        model.spectrum_analyzer().update_spectrum(model.sample_rate());
+        model.pump_bridge_spectrum();
+        model.spectrum_analyzer().update_spectrum(model.spectrum_sample_rate());
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -630,7 +631,7 @@ int main()
                     for (std::size_t i = 0; i < kCurvePoints; ++i)
                     {
                         spec_dbs[i] = model.spectrum_analyzer().sample_db_at_freq(
-                            curve_freqs[i], model.sample_rate());
+                            curve_freqs[i], model.spectrum_sample_rate());
                         spec_pts[i] = ImVec2(freq_to_x(curve_freqs[i], plot_x, plot_w),
                                              spectrum_db_to_y(spec_dbs[i], plot_y, plot_h));
                     }

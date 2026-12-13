@@ -107,6 +107,7 @@ void StudioModel::init(double sample_rate, std::size_t num_channels) noexcept
     }
 
 #if defined(AURALYZE_HAS_IPC)
+    bridge_audio_read_pos_ = 0;
     (void)ipc_channel_.open_or_create();
     if (sync_to_bridge_)
     {
@@ -170,6 +171,7 @@ void StudioModel::shutdown() noexcept
     stop_headless_thread();
 #if defined(AURALYZE_HAS_IPC)
     ipc_channel_.close();
+    bridge_audio_read_pos_ = 0;
 #endif
 }
 
@@ -604,6 +606,7 @@ void StudioModel::set_sync_to_bridge(bool enabled) noexcept
 #if defined(AURALYZE_HAS_IPC)
     if (sync_to_bridge_)
     {
+        bridge_audio_read_pos_ = 0;
         if (!ipc_channel_.is_open())
         {
             (void)ipc_channel_.open_or_create();
@@ -647,6 +650,51 @@ EngineTelemetry StudioModel::active_telemetry() const noexcept
     }
 #endif
     return latest_telemetry();
+}
+
+void StudioModel::pump_bridge_spectrum() noexcept
+{
+#if defined(AURALYZE_HAS_IPC)
+    if (!sync_to_bridge_ || !bridge_active())
+    {
+        return;
+    }
+
+    while (true)
+    {
+        const std::size_t n = ipc_channel_.read_mono_audio(
+            bridge_audio_read_pos_,
+            bridge_audio_scratch_.data(),
+            bridge_audio_scratch_.size());
+        if (n == 0)
+        {
+            break;
+        }
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            spectrum_analyzer_.push_sample(bridge_audio_scratch_[i]);
+        }
+        if (n < bridge_audio_scratch_.size())
+        {
+            break;
+        }
+    }
+#endif
+}
+
+double StudioModel::spectrum_sample_rate() const noexcept
+{
+#if defined(AURALYZE_HAS_IPC)
+    if (sync_to_bridge_ && ipc_channel_.is_open())
+    {
+        auralyze::ipc::TelemetrySnapshot snap{};
+        if (ipc_channel_.read_telemetry(snap) && snap.bridge_active != 0 && snap.sample_rate > 0)
+        {
+            return static_cast<double>(snap.sample_rate);
+        }
+    }
+#endif
+    return sample_rate_;
 }
 
 void StudioModel::publish_bridge_state() noexcept

@@ -26,6 +26,8 @@ struct SharedMemoryBlock
     ControlPayload control;
     std::atomic<std::uint64_t> telemetry_seq;
     TelemetrySnapshot telemetry;
+    std::atomic<std::uint64_t> audio_write_pos;
+    float audio_ring[kIpcAudioRingSize];
 };
 
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
@@ -248,6 +250,66 @@ bool SharedControlChannel::read_telemetry(TelemetrySnapshot& out_snap) const noe
 
     out_snap = copy;
     return true;
+}
+
+void SharedControlChannel::publish_mono_audio(const float* mono_samples, std::size_t count) noexcept
+{
+    if (block_ == nullptr || mono_samples == nullptr || count == 0)
+    {
+        return;
+    }
+
+    const std::uint64_t pos = block_->audio_write_pos.load(std::memory_order_relaxed);
+    constexpr std::uint64_t kMask = static_cast<std::uint64_t>(kIpcAudioRingSize - 1);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const std::size_t idx =
+            static_cast<std::size_t>((pos + static_cast<std::uint64_t>(i)) & kMask);
+        block_->audio_ring[idx] = mono_samples[i];
+    }
+
+    block_->audio_write_pos.store(pos + static_cast<std::uint64_t>(count),
+                                  std::memory_order_release);
+}
+
+std::size_t SharedControlChannel::read_mono_audio(std::uint64_t& last_read_pos,
+                                                  float* out_samples,
+                                                  std::size_t max_count) const noexcept
+{
+    if (block_ == nullptr || out_samples == nullptr || max_count == 0)
+    {
+        return 0;
+    }
+    if (block_->magic.load(std::memory_order_acquire) != kIpcMagic ||
+        block_->version.load(std::memory_order_relaxed) != kIpcVersion)
+    {
+        return 0;
+    }
+
+    const std::uint64_t write_pos = block_->audio_write_pos.load(std::memory_order_acquire);
+    if (write_pos <= last_read_pos)
+    {
+        return 0;
+    }
+
+    constexpr std::uint64_t kRingSize64 = static_cast<std::uint64_t>(kIpcAudioRingSize);
+    if (write_pos - last_read_pos > kRingSize64)
+    {
+        last_read_pos = write_pos - kRingSize64;
+    }
+
+    const std::size_t available = static_cast<std::size_t>(write_pos - last_read_pos);
+    const std::size_t n = std::min<std::size_t>(available, max_count);
+    constexpr std::uint64_t kMask = static_cast<std::uint64_t>(kIpcAudioRingSize - 1);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const std::size_t idx =
+            static_cast<std::size_t>((last_read_pos + static_cast<std::uint64_t>(i)) & kMask);
+        out_samples[i] = block_->audio_ring[idx];
+    }
+
+    last_read_pos += static_cast<std::uint64_t>(n);
+    return n;
 }
 
 void apply_payload_to_c_handle(AuralyzeHandle* handle,

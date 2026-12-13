@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -180,4 +181,49 @@ TEST(IpcBridgeTest, SyncPayloadIntoC11HandleProcessesAudioWithinCeiling)
     EXPECT_LT(tel.limiter_gr_db, -1.0);
 
     auralyze_destroy(handle);
+}
+
+TEST(IpcBridgeTest, AudioRingStreamsMonoSamplesAcrossWrapAround)
+{
+    const std::string shm_name = make_unique_shm_name("AudioRing");
+
+    auralyze::ipc::SharedControlChannel bridge;
+    auralyze::ipc::SharedControlChannel studio;
+    ASSERT_TRUE(bridge.open_or_create(shm_name.c_str()));
+    ASSERT_TRUE(studio.open_or_create(shm_name.c_str()));
+
+    constexpr std::size_t kTotalSamples = 12000;
+    constexpr std::size_t kChunkSize = 256;
+    static_assert(kTotalSamples > auralyze::ipc::kIpcAudioRingSize);
+
+    std::vector<float> expected(kTotalSamples, 0.0f);
+    for (std::size_t i = 0; i < kTotalSamples; ++i)
+    {
+        expected[i] = static_cast<float>(std::sin(0.017 * static_cast<double>(i)) * 0.75) +
+                      static_cast<float>(i % 97) * 0.001f;
+    }
+
+    std::vector<float> received;
+    received.reserve(kTotalSamples);
+    std::array<float, kChunkSize> read_buf{};
+    std::uint64_t read_pos = 0;
+
+    std::size_t offset = 0;
+    while (offset < kTotalSamples)
+    {
+        const std::size_t chunk = std::min(kChunkSize, kTotalSamples - offset);
+        bridge.publish_mono_audio(expected.data() + offset, chunk);
+        offset += chunk;
+
+        const std::size_t n = studio.read_mono_audio(read_pos, read_buf.data(), read_buf.size());
+        ASSERT_EQ(n, chunk);
+        received.insert(received.end(), read_buf.begin(), read_buf.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+
+    EXPECT_EQ(studio.read_mono_audio(read_pos, read_buf.data(), read_buf.size()), 0u);
+    ASSERT_EQ(received.size(), expected.size());
+    for (std::size_t i = 0; i < kTotalSamples; ++i)
+    {
+        EXPECT_EQ(received[i], expected[i]) << "Mismatch at sample index " << i;
+    }
 }

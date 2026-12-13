@@ -10,10 +10,14 @@ namespace auralyze::ipc
 {
 
 inline constexpr std::uint32_t kIpcMagic = 0x41555232u; // "AUR2"
-inline constexpr std::uint32_t kIpcVersion = 1u;
+inline constexpr std::uint32_t kIpcVersion = 2u;
 inline constexpr std::size_t kIpcMaxPersonalBands = 8;
 inline constexpr std::size_t kIpcMaxAutoEqBytes = 8192;
-inline constexpr const char* kDefaultSharedMemoryName = "Local\\AuralyzeV2ControlV1";
+inline constexpr std::size_t kIpcAudioRingSize = 8192;
+inline constexpr const char* kDefaultSharedMemoryName = "Local\\AuralyzeV2ControlV2";
+
+static_assert((kIpcAudioRingSize & (kIpcAudioRingSize - 1)) == 0,
+              "kIpcAudioRingSize must be a power of two");
 
 struct SharedBandParams
 {
@@ -78,6 +82,11 @@ public:
 
     void publish_telemetry(const TelemetrySnapshot& snap) noexcept;
     [[nodiscard]] bool read_telemetry(TelemetrySnapshot& out_snap) const noexcept;
+
+    void publish_mono_audio(const float* mono_samples, std::size_t count) noexcept;
+    [[nodiscard]] std::size_t read_mono_audio(std::uint64_t& last_read_pos,
+                                              float* out_samples,
+                                              std::size_t max_count) const noexcept;
 
 private:
     void* mapping_handle_{nullptr};
