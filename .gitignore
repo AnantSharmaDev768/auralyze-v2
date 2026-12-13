@@ -1,5 +1,6 @@
-# Build directories
+# Build and distribution directories
 build/
+dist/
 out/
 x64/
 Debug/
