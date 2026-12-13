@@ -2,17 +2,22 @@ cmake_minimum_required(VERSION 3.24)
 
 project(auralyze
     VERSION 2.0.0
-    LANGUAGES CXX
+    LANGUAGES CXX C
 )
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
 option(AURALYZE_BUILD_TESTS "Build Auralyze unit tests" ON)
 option(AURALYZE_BUILD_CLI "Build Auralyze CLI host" ON)
 option(AURALYZE_BUILD_PLUGIN_HOST "Build Auralyze CLAP/VST3/Standalone plugin host" ON)
 option(AURALYZE_BUILD_STUDIO "Build Auralyze Dear ImGui desktop studio" ON)
+option(AURALYZE_BUILD_C_SDK "Build Auralyze C11 shared SDK (auralyze_c)" ON)
 
 add_subdirectory(core)
 

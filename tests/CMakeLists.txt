@@ -47,5 +47,32 @@ if(TARGET auralyze_studio_model)
     target_link_libraries(auralyze_tests PRIVATE auralyze_studio_model)
 endif()
 
+if(AURALYZE_BUILD_C_SDK AND TARGET auralyze_c)
+    add_executable(test_c_api test_c_api.c)
 
+    target_link_libraries(test_c_api PRIVATE auralyze::c)
 
+    target_compile_features(test_c_api PRIVATE c_std_11)
+    set_target_properties(test_c_api PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+
+    target_compile_options(test_c_api
+        PRIVATE
+            $<$<C_COMPILER_ID:MSVC>:/W4 /WX>
+            $<$<NOT:$<C_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic -Werror>
+    )
+
+    if(WIN32)
+        add_custom_command(TARGET test_c_api POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:auralyze_c>
+                $<TARGET_FILE_DIR:test_c_api>
+            COMMENT "Copying auralyze_c.dll next to test_c_api"
+        )
+    endif()
+
+    add_test(NAME CApiPureC11Test COMMAND test_c_api)
+endif()
