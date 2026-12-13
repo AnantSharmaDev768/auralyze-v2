@@ -22,10 +22,10 @@ struct SharedMemoryBlock
 {
     std::atomic<std::uint32_t> magic;
     std::atomic<std::uint32_t> version;
-    std::atomic<std::uint64_t> control_seq;
-    ControlPayload control;
-    std::atomic<std::uint64_t> telemetry_seq;
-    TelemetrySnapshot telemetry;
+    std::atomic<std::uint32_t> control_initialized;
+    std::atomic<std::uint32_t> telemetry_initialized;
+    TripleBuffer<ControlPayload> control_tb;
+    TripleBuffer<TelemetrySnapshot> telemetry_tb;
     std::atomic<std::uint64_t> audio_write_pos;
     float audio_ring[kIpcAudioRingSize];
 };
@@ -59,6 +59,13 @@ namespace
     default:
         return AURALYZE_CROSSFEED_OFF;
     }
+}
+
+[[nodiscard]] bool is_block_ready(const SharedMemoryBlock* block) noexcept
+{
+    return block != nullptr &&
+           block->magic.load(std::memory_order_acquire) == kIpcMagic &&
+           block->version.load(std::memory_order_relaxed) == kIpcVersion;
 }
 
 } // namespace
@@ -98,23 +105,33 @@ bool SharedControlChannel::open_or_create(const char* mapping_name) noexcept
     if (!already_exists)
     {
         std::memset(mapped, 0, sizeof(SharedMemoryBlock));
+        block->control_tb.init();
+        block->telemetry_tb.init();
         block->version.store(kIpcVersion, std::memory_order_relaxed);
         block->magic.store(kIpcMagic, std::memory_order_release);
     }
     else
     {
-        const std::uint32_t m = block->magic.load(std::memory_order_acquire);
+        std::uint32_t m = block->magic.load(std::memory_order_acquire);
+        for (int spin = 0; spin < 50 && m == 0u; ++spin)
+        {
+            Sleep(1);
+            m = block->magic.load(std::memory_order_acquire);
+        }
+
         const std::uint32_t v = block->version.load(std::memory_order_relaxed);
-        if (m != 0u && (m != kIpcMagic || v != kIpcVersion))
+        if (m == 0u)
+        {
+            block->control_tb.init();
+            block->telemetry_tb.init();
+            block->version.store(kIpcVersion, std::memory_order_relaxed);
+            block->magic.store(kIpcMagic, std::memory_order_release);
+        }
+        else if (m != kIpcMagic || v != kIpcVersion)
         {
             UnmapViewOfFile(mapped);
             CloseHandle(handle);
             return false;
-        }
-        if (m == 0u)
-        {
-            block->version.store(kIpcVersion, std::memory_order_relaxed);
-            block->magic.store(kIpcMagic, std::memory_order_release);
         }
     }
 
@@ -153,108 +170,85 @@ bool SharedControlChannel::is_open() const noexcept
 
 void SharedControlChannel::publish_control(const ControlPayload& payload) noexcept
 {
-    if (block_ == nullptr)
+    if (!is_block_ready(block_))
     {
         return;
     }
 
-    const std::uint64_t seq = block_->control_seq.load(std::memory_order_relaxed);
-    const std::uint64_t odd_seq = ((seq & 1ULL) != 0ULL) ? seq : (seq + 1ULL);
-    block_->control_seq.store(odd_seq, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_acq_rel);
-
-    block_->control = payload;
-    if (block_->control.autoeq_text_len >= kIpcMaxAutoEqBytes)
+    if (payload.autoeq_text_len >= kIpcMaxAutoEqBytes ||
+        payload.autoeq_text[payload.autoeq_text_len] != '\0')
     {
-        block_->control.autoeq_text_len = static_cast<std::uint32_t>(kIpcMaxAutoEqBytes - 1);
+        ControlPayload sanitized = payload;
+        if (sanitized.autoeq_text_len >= kIpcMaxAutoEqBytes)
+        {
+            sanitized.autoeq_text_len = static_cast<std::uint32_t>(kIpcMaxAutoEqBytes - 1);
+        }
+        sanitized.autoeq_text[sanitized.autoeq_text_len] = '\0';
+        block_->control_tb.publish(sanitized);
     }
-    block_->control.autoeq_text[block_->control.autoeq_text_len] = '\0';
+    else
+    {
+        block_->control_tb.publish(payload);
+    }
 
-    block_->control_seq.store(odd_seq + 1ULL, std::memory_order_release);
+    block_->control_initialized.store(1u, std::memory_order_release);
 }
 
-bool SharedControlChannel::poll_control(std::uint64_t& last_seen_seq,
-                                        ControlPayload& out_payload) const noexcept
+bool SharedControlChannel::poll_control(ControlPayload& out_payload) const noexcept
 {
-    if (block_ == nullptr)
+    if (!is_block_ready(block_))
     {
         return false;
     }
-    if (block_->magic.load(std::memory_order_acquire) != kIpcMagic ||
-        block_->version.load(std::memory_order_relaxed) != kIpcVersion)
+    if (block_->control_initialized.load(std::memory_order_acquire) == 0u)
     {
         return false;
     }
+    return block_->control_tb.consume(out_payload);
+}
 
-    const std::uint64_t s1 = block_->control_seq.load(std::memory_order_acquire);
-    if ((s1 & 1ULL) != 0ULL || s1 == last_seen_seq || s1 == 0ULL)
+bool SharedControlChannel::read_latest_control(ControlPayload& out_payload) const noexcept
+{
+    if (!is_block_ready(block_))
     {
         return false;
     }
-
-    const ControlPayload copy = block_->control;
-    std::atomic_thread_fence(std::memory_order_acquire);
-    const std::uint64_t s2 = block_->control_seq.load(std::memory_order_relaxed);
-    if (s1 != s2)
+    if (block_->control_initialized.load(std::memory_order_acquire) == 0u)
     {
         return false;
     }
-
-    last_seen_seq = s1;
-    out_payload = copy;
+    block_->control_tb.read_latest(out_payload);
     return true;
 }
 
 void SharedControlChannel::publish_telemetry(const TelemetrySnapshot& snap) noexcept
 {
-    if (block_ == nullptr)
+    if (!is_block_ready(block_))
     {
         return;
     }
 
-    const std::uint64_t seq = block_->telemetry_seq.load(std::memory_order_relaxed);
-    const std::uint64_t odd_seq = ((seq & 1ULL) != 0ULL) ? seq : (seq + 1ULL);
-    block_->telemetry_seq.store(odd_seq, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_acq_rel);
-
-    block_->telemetry = snap;
-
-    block_->telemetry_seq.store(odd_seq + 1ULL, std::memory_order_release);
+    block_->telemetry_tb.publish(snap);
+    block_->telemetry_initialized.store(1u, std::memory_order_release);
 }
 
 bool SharedControlChannel::read_telemetry(TelemetrySnapshot& out_snap) const noexcept
 {
-    if (block_ == nullptr)
+    if (!is_block_ready(block_))
     {
         return false;
     }
-    if (block_->magic.load(std::memory_order_acquire) != kIpcMagic ||
-        block_->version.load(std::memory_order_relaxed) != kIpcVersion)
+    if (block_->telemetry_initialized.load(std::memory_order_acquire) == 0u)
     {
         return false;
     }
-
-    const std::uint64_t s1 = block_->telemetry_seq.load(std::memory_order_acquire);
-    if ((s1 & 1ULL) != 0ULL || s1 == 0ULL)
-    {
-        return false;
-    }
-
-    const TelemetrySnapshot copy = block_->telemetry;
-    std::atomic_thread_fence(std::memory_order_acquire);
-    const std::uint64_t s2 = block_->telemetry_seq.load(std::memory_order_relaxed);
-    if (s1 != s2)
-    {
-        return false;
-    }
-
-    out_snap = copy;
+    block_->telemetry_tb.read_latest(out_snap);
     return true;
 }
 
 void SharedControlChannel::publish_mono_audio(const float* mono_samples, std::size_t count) noexcept
 {
-    if (block_ == nullptr || mono_samples == nullptr || count == 0)
+    if (!is_block_ready(block_) || mono_samples == nullptr || count == 0)
     {
         return;
     }
@@ -276,12 +270,7 @@ std::size_t SharedControlChannel::read_mono_audio(std::uint64_t& last_read_pos,
                                                   float* out_samples,
                                                   std::size_t max_count) const noexcept
 {
-    if (block_ == nullptr || out_samples == nullptr || max_count == 0)
-    {
-        return 0;
-    }
-    if (block_->magic.load(std::memory_order_acquire) != kIpcMagic ||
-        block_->version.load(std::memory_order_relaxed) != kIpcVersion)
+    if (!is_block_ready(block_) || out_samples == nullptr || max_count == 0)
     {
         return 0;
     }

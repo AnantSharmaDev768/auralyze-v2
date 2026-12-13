@@ -147,6 +147,7 @@ private:
     bool sync_to_bridge_{true};
 #if defined(AURALYZE_HAS_IPC)
     auralyze::ipc::SharedControlChannel ipc_channel_{};
+    std::uint64_t control_publish_seq_{0};
     std::uint64_t bridge_audio_read_pos_{0};
     std::array<float, 4096> bridge_audio_scratch_{};
 #endif

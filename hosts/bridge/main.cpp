@@ -74,13 +74,22 @@ struct BridgeAudioState
     AuralyzeHandle* handle{nullptr};
     auralyze::ipc::SharedControlChannel ipc{};
     auralyze::ipc::ControlPayload polled_payload{};
-    std::uint64_t last_control_seq{0};
     std::uint64_t last_autoeq_hash{0};
     std::uint32_t last_autoeq_len{0};
     std::uint32_t sample_rate{48000};
     std::uint32_t telemetry_frame_accum{0};
     std::uint32_t telemetry_interval_frames{960}; // ~20 ms at 48 kHz
+
+    std::atomic<std::uint64_t> callbacks_total{0};
+    std::atomic<std::uint64_t> capture_frames_total{0};
+    std::atomic<std::uint64_t> render_frames_total{0};
+    std::atomic<std::uint64_t> underrun_count{0};
+    std::atomic<std::uint64_t> overrun_count{0};
+    std::atomic<std::uint64_t> max_callback_us{0};
+    std::atomic<std::uint64_t> last_control_seq{0};
 };
+
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 
 void publish_live_telemetry(BridgeAudioState& state, bool active) noexcept
 {
@@ -110,6 +119,7 @@ void duplex_audio_callback(ma_device* device,
                            const void* input,
                            ma_uint32 frame_count)
 {
+    const auto cb_start = std::chrono::steady_clock::now();
     auto* state = static_cast<BridgeAudioState*>(device->pUserData);
     auto* out_f32 = static_cast<float*>(output);
     const auto* in_f32 = static_cast<const float*>(input);
@@ -117,6 +127,36 @@ void duplex_audio_callback(ma_device* device,
     if (out_f32 == nullptr || frame_count == 0)
     {
         return;
+    }
+
+    if (state != nullptr)
+    {
+        state->callbacks_total.fetch_add(1, std::memory_order_relaxed);
+        state->render_frames_total.fetch_add(frame_count, std::memory_order_relaxed);
+
+        bool capture_ok = (in_f32 != nullptr);
+        if (device->type == ma_device_type_duplex &&
+            device->duplexRB.rb.rb.subbufferSizeInBytes > 0)
+        {
+            const ma_uint32 avail_read = ma_pcm_rb_available_read(&device->duplexRB.rb);
+            const ma_uint32 avail_write = ma_pcm_rb_available_write(&device->duplexRB.rb);
+            if (avail_read < frame_count)
+            {
+                capture_ok = false;
+            }
+            if (avail_write == 0u)
+            {
+                state->overrun_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (capture_ok)
+        {
+            state->capture_frames_total.fetch_add(frame_count, std::memory_order_relaxed);
+        }
+        else
+        {
+            state->underrun_count.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     const std::size_t sample_count = static_cast<std::size_t>(frame_count) * 2u;
@@ -134,8 +174,14 @@ void duplex_audio_callback(ma_device* device,
         return;
     }
 
-    if (state->ipc.poll_control(state->last_control_seq, state->polled_payload))
+    if (state->ipc.poll_control(state->polled_payload))
     {
+        const std::uint64_t next_seq =
+            (state->polled_payload.sequence != 0u)
+                ? state->polled_payload.sequence
+                : (state->last_control_seq.load(std::memory_order_relaxed) + 1u);
+        state->last_control_seq.store(next_seq, std::memory_order_relaxed);
+
         const std::uint64_t new_hash = auralyze::ipc::compute_autoeq_hash(state->polled_payload);
         const bool apply_autoeq =
             (state->polled_payload.autoeq_text_len > 0) &&
@@ -174,6 +220,16 @@ void duplex_audio_callback(ma_device* device,
     {
         state->telemetry_frame_accum = 0;
         publish_live_telemetry(*state, true);
+    }
+
+    const auto cb_end = std::chrono::steady_clock::now();
+    const auto elapsed_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(cb_end - cb_start).count());
+    std::uint64_t prev_max = state->max_callback_us.load(std::memory_order_relaxed);
+    while (elapsed_us > prev_max &&
+           !state->max_callback_us.compare_exchange_weak(
+               prev_max, elapsed_us, std::memory_order_relaxed, std::memory_order_relaxed))
+    {
     }
 }
 
@@ -354,8 +410,7 @@ int run_self_test()
     studio_side.publish_control(tx);
 
     auralyze::ipc::ControlPayload rx{};
-    std::uint64_t last_seq = 0;
-    if (!bridge_side.poll_control(last_seq, rx))
+    if (!bridge_side.poll_control(rx))
     {
         std::fprintf(stderr, "Self-test failed: poll_control did not receive published payload.\n");
         return 1;
@@ -467,7 +522,8 @@ void print_usage()
         "  auralyze_bridge --list\n"
         "  auralyze_bridge --self-test\n"
         "  auralyze_bridge --in <index|substring> --out <index|substring> "
-        "[--sr 48000] [--period-ms 10] [--ipc Local\\AuralyzeV2ControlV2]\n",
+        "[--sr 48000] [--period-ms 10] [--ipc Local\\AuralyzeV2ControlV3] "
+        "[--soak] [--soak-interval 10] [--soak-log <filepath>]\n",
         auralyze_version_string());
 }
 
@@ -477,6 +533,9 @@ int main(int argc, char** argv)
 {
     bool do_list = false;
     bool do_self_test = false;
+    bool soak_enabled = false;
+    std::uint32_t soak_interval_sec = 10;
+    std::string soak_log_path;
     std::string in_selector;
     std::string out_selector;
     std::uint32_t sample_rate = 48000;
@@ -493,6 +552,19 @@ int main(int argc, char** argv)
         else if (arg == "--self-test")
         {
             do_self_test = true;
+        }
+        else if (arg == "--soak")
+        {
+            soak_enabled = true;
+        }
+        else if (arg == "--soak-interval" && i + 1 < argc)
+        {
+            const long v = std::strtol(argv[++i], nullptr, 10);
+            soak_interval_sec = static_cast<std::uint32_t>(std::clamp(v, 1L, 86400L));
+        }
+        else if (arg == "--soak-log" && i + 1 < argc)
+        {
+            soak_log_path = argv[++i];
         }
         else if (arg == "--in" && i + 1 < argc)
         {
@@ -609,8 +681,11 @@ int main(int argc, char** argv)
     {
         std::fprintf(stderr, "Warning: failed to open shared memory '%s'.\n", ipc_name.c_str());
     }
-    else if (state.ipc.poll_control(state.last_control_seq, state.polled_payload))
+    else if (state.ipc.read_latest_control(state.polled_payload))
     {
+        const std::uint64_t init_seq =
+            (state.polled_payload.sequence != 0u) ? state.polled_payload.sequence : 1u;
+        state.last_control_seq.store(init_seq, std::memory_order_relaxed);
         const bool has_autoeq = state.polled_payload.autoeq_text_len > 0;
         auralyze::ipc::apply_payload_to_c_handle(
             state.handle, state.polled_payload, has_autoeq, true);
@@ -677,9 +752,102 @@ int main(int argc, char** argv)
                 period_ms,
                 ipc_name.c_str());
 
+    std::FILE* soak_csv = nullptr;
+    if (soak_enabled && !soak_log_path.empty())
+    {
+#ifdef _MSC_VER
+        if (fopen_s(&soak_csv, soak_log_path.c_str(), "a") != 0)
+        {
+            soak_csv = nullptr;
+        }
+#else
+        soak_csv = std::fopen(soak_log_path.c_str(), "a");
+#endif
+        if (soak_csv == nullptr)
+        {
+            std::fprintf(stderr,
+                         "Warning: failed to open soak CSV log '%s'.\n",
+                         soak_log_path.c_str());
+        }
+        else if (std::ftell(soak_csv) == 0)
+        {
+            std::fprintf(soak_csv,
+                         "elapsed_s,callbacks,cap_frames,ren_frames,drift_frames,drift_ppm,"
+                         "underruns,overruns,max_cb_us,control_seq\n");
+            std::fflush(soak_csv);
+        }
+    }
+
+    const auto soak_start = std::chrono::steady_clock::now();
+    auto next_soak_tick = soak_start + std::chrono::seconds(soak_interval_sec);
+
     while (!g_stop_requested.load(std::memory_order_acquire))
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        if (soak_enabled)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_soak_tick)
+            {
+                const auto elapsed_s = static_cast<unsigned long long>(
+                    std::chrono::duration_cast<std::chrono::seconds>(now - soak_start).count());
+                const std::uint64_t cb = state.callbacks_total.load(std::memory_order_relaxed);
+                const std::uint64_t cap = state.capture_frames_total.load(std::memory_order_relaxed);
+                const std::uint64_t ren = state.render_frames_total.load(std::memory_order_relaxed);
+                const std::uint64_t underruns = state.underrun_count.load(std::memory_order_relaxed);
+                const std::uint64_t overruns = state.overrun_count.load(std::memory_order_relaxed);
+                const std::uint64_t max_cb_us =
+                    state.max_callback_us.exchange(0, std::memory_order_relaxed);
+                const std::uint64_t ctrl_seq =
+                    state.last_control_seq.load(std::memory_order_relaxed);
+                const std::int64_t drift_frames =
+                    static_cast<std::int64_t>(cap) - static_cast<std::int64_t>(ren);
+                const double drift_ppm =
+                    (ren > 0)
+                        ? (1e6 * static_cast<double>(drift_frames) / static_cast<double>(ren))
+                        : 0.0;
+
+                std::printf(
+                    "[SOAK t=%llus] cb=%llu cap_frames=%llu ren_frames=%llu "
+                    "drift_frames=%lld (%.1f ppm) underruns=%llu overruns=%llu max_cb_us=%llu\n",
+                    elapsed_s,
+                    static_cast<unsigned long long>(cb),
+                    static_cast<unsigned long long>(cap),
+                    static_cast<unsigned long long>(ren),
+                    static_cast<long long>(drift_frames),
+                    drift_ppm,
+                    static_cast<unsigned long long>(underruns),
+                    static_cast<unsigned long long>(overruns),
+                    static_cast<unsigned long long>(max_cb_us));
+                std::fflush(stdout);
+
+                if (soak_csv != nullptr)
+                {
+                    std::fprintf(soak_csv,
+                                 "%llu,%llu,%llu,%llu,%lld,%.3f,%llu,%llu,%llu,%llu\n",
+                                 elapsed_s,
+                                 static_cast<unsigned long long>(cb),
+                                 static_cast<unsigned long long>(cap),
+                                 static_cast<unsigned long long>(ren),
+                                 static_cast<long long>(drift_frames),
+                                 drift_ppm,
+                                 static_cast<unsigned long long>(underruns),
+                                 static_cast<unsigned long long>(overruns),
+                                 static_cast<unsigned long long>(max_cb_us),
+                                 static_cast<unsigned long long>(ctrl_seq));
+                    std::fflush(soak_csv);
+                }
+
+                next_soak_tick += std::chrono::seconds(soak_interval_sec);
+            }
+        }
+    }
+
+    if (soak_csv != nullptr)
+    {
+        std::fclose(soak_csv);
+        soak_csv = nullptr;
     }
 
     std::printf("\nStopping Auralyze Bridge...\n");

@@ -4,11 +4,14 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -21,9 +24,66 @@ std::string make_unique_shm_name(const char* tag)
     return std::string("Local\\AuralyzeTest_") + tag + "_" + std::to_string(ticks);
 }
 
+void fill_deterministic_payload(auralyze::ipc::ControlPayload& tx, std::uint64_t seq)
+{
+    tx.sequence = seq;
+    tx.master_bypass = static_cast<std::uint8_t>(seq & 1u);
+    tx.loudness_match_bypass = static_cast<std::uint8_t>((seq >> 1) & 1u);
+    tx.crossfeed_mode = static_cast<std::uint8_t>(seq % 4u);
+    tx.limiter_ceiling_db = -0.1 - 0.1 * static_cast<double>(seq % 100u);
+    tx.limiter_release_ms = 10.0 + static_cast<double>(seq % 490u);
+    tx.personal_preamp_db = -6.0 + 0.05 * static_cast<double>(seq % 200u);
+    tx.personal_band_count = static_cast<std::uint32_t>(auralyze::ipc::kIpcMaxPersonalBands);
+
+    for (std::size_t b = 0; b < auralyze::ipc::kIpcMaxPersonalBands; ++b)
+    {
+        tx.personal_bands[b].enabled = static_cast<std::uint8_t>((seq + b) & 1u);
+        tx.personal_bands[b].filter_type = static_cast<std::uint8_t>(1u + ((seq + b) % 7u));
+        tx.personal_bands[b].freq_hz = 40.0 * static_cast<double>(b + 1) +
+                                       static_cast<double>(seq % 500u);
+        tx.personal_bands[b].q = 0.5 + 0.01 * static_cast<double>((seq + b) % 100u);
+        tx.personal_bands[b].gain_db = -12.0 + 0.1 * static_cast<double>((seq + b * 7u) % 240u);
+    }
+
+    const int len = std::snprintf(
+        tx.autoeq_text,
+        sizeof(tx.autoeq_text),
+        "Preamp: -1.0 dB\nFilter 1: ON PK Fc %.1f Hz Gain %.1f dB Q 1.00 # seq=%llu\n",
+        100.0 + static_cast<double>(seq % 1000u),
+        -3.0 + 0.05 * static_cast<double>(seq % 120u),
+        static_cast<unsigned long long>(seq));
+    tx.autoeq_text_len = (len > 0) ? static_cast<std::uint32_t>(len) : 0u;
+}
+
+void verify_deterministic_payload(const auralyze::ipc::ControlPayload& rx)
+{
+    auralyze::ipc::ControlPayload expected{};
+    fill_deterministic_payload(expected, rx.sequence);
+
+    ASSERT_EQ(rx.master_bypass, expected.master_bypass);
+    ASSERT_EQ(rx.loudness_match_bypass, expected.loudness_match_bypass);
+    ASSERT_EQ(rx.crossfeed_mode, expected.crossfeed_mode);
+    ASSERT_DOUBLE_EQ(rx.limiter_ceiling_db, expected.limiter_ceiling_db);
+    ASSERT_DOUBLE_EQ(rx.limiter_release_ms, expected.limiter_release_ms);
+    ASSERT_DOUBLE_EQ(rx.personal_preamp_db, expected.personal_preamp_db);
+    ASSERT_EQ(rx.personal_band_count, expected.personal_band_count);
+
+    for (std::size_t b = 0; b < auralyze::ipc::kIpcMaxPersonalBands; ++b)
+    {
+        ASSERT_EQ(rx.personal_bands[b].enabled, expected.personal_bands[b].enabled);
+        ASSERT_EQ(rx.personal_bands[b].filter_type, expected.personal_bands[b].filter_type);
+        ASSERT_DOUBLE_EQ(rx.personal_bands[b].freq_hz, expected.personal_bands[b].freq_hz);
+        ASSERT_DOUBLE_EQ(rx.personal_bands[b].q, expected.personal_bands[b].q);
+        ASSERT_DOUBLE_EQ(rx.personal_bands[b].gain_db, expected.personal_bands[b].gain_db);
+    }
+
+    ASSERT_EQ(rx.autoeq_text_len, expected.autoeq_text_len);
+    ASSERT_STREQ(rx.autoeq_text, expected.autoeq_text);
+}
+
 } // namespace
 
-TEST(IpcBridgeTest, SharedControlChannelSeqlockRoundTripAndTelemetry)
+TEST(IpcBridgeTest, SharedControlChannelTripleBufferRoundTripAndTelemetry)
 {
     const std::string shm_name = make_unique_shm_name("RoundTrip");
 
@@ -36,10 +96,13 @@ TEST(IpcBridgeTest, SharedControlChannelSeqlockRoundTripAndTelemetry)
 
     // Nothing published yet
     auralyze::ipc::ControlPayload rx{};
-    std::uint64_t last_seq = 0;
-    EXPECT_FALSE(bridge.poll_control(last_seq, rx));
+    EXPECT_FALSE(bridge.poll_control(rx));
+    EXPECT_FALSE(bridge.read_latest_control(rx));
+    auralyze::ipc::TelemetrySnapshot empty_snap{};
+    EXPECT_FALSE(studio.read_telemetry(empty_snap));
 
     auralyze::ipc::ControlPayload tx{};
+    tx.sequence = 42u;
     tx.master_bypass = 0;
     tx.loudness_match_bypass = 1;
     tx.crossfeed_mode = 2;
@@ -68,8 +131,8 @@ TEST(IpcBridgeTest, SharedControlChannelSeqlockRoundTripAndTelemetry)
 
     studio.publish_control(tx);
 
-    ASSERT_TRUE(bridge.poll_control(last_seq, rx));
-    EXPECT_NE(last_seq, 0u);
+    ASSERT_TRUE(bridge.poll_control(rx));
+    EXPECT_EQ(rx.sequence, 42u);
     EXPECT_EQ(rx.master_bypass, 0u);
     EXPECT_EQ(rx.loudness_match_bypass, 1u);
     EXPECT_EQ(rx.crossfeed_mode, 2u);
@@ -83,8 +146,12 @@ TEST(IpcBridgeTest, SharedControlChannelSeqlockRoundTripAndTelemetry)
     EXPECT_EQ(rx.autoeq_text_len, tx.autoeq_text_len);
     EXPECT_STREQ(rx.autoeq_text, kAutoEq);
 
-    // Polling again without a new publish returns false
-    EXPECT_FALSE(bridge.poll_control(last_seq, rx));
+    // Polling again without a new publish returns false, while read_latest_control retains state
+    EXPECT_FALSE(bridge.poll_control(rx));
+    auralyze::ipc::ControlPayload latest_rx{};
+    ASSERT_TRUE(bridge.read_latest_control(latest_rx));
+    EXPECT_EQ(latest_rx.sequence, 42u);
+    EXPECT_STREQ(latest_rx.autoeq_text, kAutoEq);
 
     auralyze::ipc::TelemetrySnapshot snap_tx{};
     snap_tx.bridge_active = 1;
@@ -107,6 +174,12 @@ TEST(IpcBridgeTest, SharedControlChannelSeqlockRoundTripAndTelemetry)
     EXPECT_DOUBLE_EQ(snap_rx.dry_rms_dbfs, -14.5);
     EXPECT_DOUBLE_EQ(snap_rx.wet_rms_dbfs, -14.4);
     EXPECT_DOUBLE_EQ(snap_rx.ab_match_gain_db, -0.10);
+
+    // Multiple reads on UI side remain consistent
+    auralyze::ipc::TelemetrySnapshot snap_rx2{};
+    ASSERT_TRUE(studio.read_telemetry(snap_rx2));
+    EXPECT_EQ(snap_rx2.bridge_active, 1u);
+    EXPECT_DOUBLE_EQ(snap_rx2.output_peak_dbfs, -1.20);
 }
 
 TEST(IpcBridgeTest, SyncPayloadIntoC11HandleProcessesAudioWithinCeiling)
@@ -119,6 +192,7 @@ TEST(IpcBridgeTest, SyncPayloadIntoC11HandleProcessesAudioWithinCeiling)
     ASSERT_TRUE(bridge.open_or_create(shm_name.c_str()));
 
     auralyze::ipc::ControlPayload tx{};
+    tx.sequence = 1u;
     tx.master_bypass = 0;
     tx.loudness_match_bypass = 0;
     tx.crossfeed_mode = 1; // Subtle
@@ -141,8 +215,7 @@ TEST(IpcBridgeTest, SyncPayloadIntoC11HandleProcessesAudioWithinCeiling)
     studio.publish_control(tx);
 
     auralyze::ipc::ControlPayload rx{};
-    std::uint64_t seq = 0;
-    ASSERT_TRUE(bridge.poll_control(seq, rx));
+    ASSERT_TRUE(bridge.poll_control(rx));
 
     AuralyzeHandle* handle = auralyze_create();
     ASSERT_NE(handle, nullptr);
@@ -226,4 +299,69 @@ TEST(IpcBridgeTest, AudioRingStreamsMonoSamplesAcrossWrapAround)
     {
         EXPECT_EQ(received[i], expected[i]) << "Mismatch at sample index " << i;
     }
+}
+
+TEST(IpcBridgeTest, TripleBufferConcurrentStressZeroTearing)
+{
+    const std::string shm_name = make_unique_shm_name("TripleStress");
+
+    auralyze::ipc::SharedControlChannel studio;
+    auralyze::ipc::SharedControlChannel bridge;
+    ASSERT_TRUE(studio.open_or_create(shm_name.c_str()));
+    ASSERT_TRUE(bridge.open_or_create(shm_name.c_str()));
+
+    constexpr std::uint64_t kNumPublishes = 50000;
+    std::atomic<bool> start{false};
+    std::atomic<bool> writer_done{false};
+
+    std::thread writer([&]() {
+        while (!start.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+        auralyze::ipc::ControlPayload tx{};
+        for (std::uint64_t seq = 1; seq <= kNumPublishes; ++seq)
+        {
+            fill_deterministic_payload(tx, seq);
+            studio.publish_control(tx);
+        }
+        writer_done.store(true, std::memory_order_release);
+    });
+
+    std::uint64_t prev_seq = 0;
+    std::uint64_t consumed_count = 0;
+    auralyze::ipc::ControlPayload rx{};
+
+    start.store(true, std::memory_order_release);
+
+    while (!writer_done.load(std::memory_order_acquire))
+    {
+        if (bridge.poll_control(rx))
+        {
+            ASSERT_GE(rx.sequence, prev_seq);
+            ASSERT_GT(rx.sequence, 0u);
+            verify_deterministic_payload(rx);
+            prev_seq = rx.sequence;
+            ++consumed_count;
+        }
+    }
+
+    // Drain any final snapshot published right before writer_done
+    while (bridge.poll_control(rx))
+    {
+        ASSERT_GE(rx.sequence, prev_seq);
+        verify_deterministic_payload(rx);
+        prev_seq = rx.sequence;
+        ++consumed_count;
+    }
+
+    writer.join();
+
+    EXPECT_GT(consumed_count, 0u);
+    EXPECT_EQ(prev_seq, kNumPublishes);
+
+    auralyze::ipc::ControlPayload final_latest{};
+    ASSERT_TRUE(bridge.read_latest_control(final_latest));
+    EXPECT_EQ(final_latest.sequence, kNumPublishes);
+    verify_deterministic_payload(final_latest);
 }

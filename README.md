@@ -32,12 +32,13 @@ Auralyze v2 strictly isolates platform-independent DSP inside `/core` from OS au
 +-----------+   +---------------------+   | Wizard/Blind A/B |   +------+------+
                                           +--------+---------+          |
                                                    |                    |
-                  Lock-Free Shared Memory IPC      |                    |
-                  (Local\AuralyzeV2ControlV2:      |                    |
-                   Seqlock Control/Telemetry +     |                    v
-                   8192-Sample SPSC Audio Ring)    +---------> +-----------------+
+                  Wait-Free Shared Memory IPC      |                    |
+                  (Local\AuralyzeV2ControlV3:      |                    |
+                   UB-Free Triple-Buffer Control/  |                    v
+                   Telemetry + 8192 SPSC Ring)     +---------> +-----------------+
                                                                | hosts/bridge    |
                   [Windows Apps] -> [VB-Cable] -> WASAPI In -> | Duplex WASAPI   |
+                                                               | + --soak Logger |
                                                                | -> Headphones   |
                                                                +-----------------+
 ```
@@ -48,9 +49,9 @@ auralyze-v2/
 ├── hosts/
 │   ├── cli/               # Offline WAV processor & DSP benchmark runner (dr_libs)
 │   ├── clap/              # CLAP, VST3, and WASAPI standalone host (clap-wrapper)
-│   ├── bridge/            # System-wide WASAPI duplex audio bridge & lock-free seqlock/ring IPC
+│   ├── bridge/            # System-wide WASAPI duplex audio bridge & wait-free TripleBuffer/ring IPC
 │   └── studio/            # Interactive Desktop Studio (Dear ImGui + GLFW + miniaudio WASAPI)
-├── tests/                 # GoogleTest math/concurrency/IPC suite (59/59 tests) + pure-C11 ABI test
+├── tests/                 # GoogleTest math/concurrency/IPC suite (60/60 tests) + pure-C11 ABI test
 └── docs/                  # OEM/B2B SDK integration guide & live Studio preview
 ```
 
@@ -61,17 +62,17 @@ auralyze-v2/
 
 ## Verified DSP Pipeline & Benchmarks
 
-All **59 / 59** CTest targets (`auralyze_tests`, `CliBenchSmokeTest`, `CApiPureC11Test`, and `BridgeSelfTest`) pass on Windows MSVC Release under `/W4 /WX`.
+All **60 / 60** CTest targets (`auralyze_tests`, `CliBenchSmokeTest`, `CApiPureC11Test`, and `BridgeSelfTest`) pass on Windows MSVC Release under `/W4 /WX`.
 
-Measured on Windows x64 (`win-msvc-release`, `48 kHz` / `128-sample` buffer):
+Measured on `Intel(R) Core(TM) i5-7300HQ CPU @ 2.50GHz`, Windows x64 (`win-msvc-release`, `48 kHz` / `128-sample` buffer):
 
 | Workload | CPU Load | Real-Time Speedup | Notes |
 | --- | --- | --- | --- |
 | 10-Band Stereo AutoEQ | **1.03% CPU** | **97.52x RT** | Typical headphone correction profile |
 | Full Chain (EQ + Crossfeed + Limiter) | **1.16% CPU** | **86.56x RT** | Production end-to-end signal path |
 | 32-Band Stereo PEQ (Worst-Case) | **2.94% CPU** | **33.96x RT** | All 32 bands active & modulated |
-| Signal Integrity (Sine Fidelity) | — | **-153.04 dB THD+N** | 64-bit TPT double-precision pipeline |
-| Automated Test Suite (`ctest`) | — | **59 / 59 Passing** | Math, concurrency, C11 ABI, CLI, CLAP, Studio & IPC |
+| Signal Integrity (Sine Fidelity) | — | **-153.04 dB THD+N** | 64-bit internal DSP pipeline (prior to float32 / 24-bit DAC quantization) |
+| Automated Test Suite (`ctest`) | — | **60 / 60 Passing** | Math, concurrency, C11 ABI, CLI, CLAP, Studio & IPC stress |
 
 ### DSP Modules
 1. **Cytomic 64-bit TPT State-Variable Filter (`TptSvf`)** — Topology-preserving linear trapezoidal integration in IEEE-754 double precision supporting Bell, Low/High Shelf, Low/High Pass, Notch, BandPass, and AllPass topologies, verified within `< 0.01 dB` of analytical RBJ transfer functions.
@@ -85,7 +86,7 @@ Measured on Windows x64 (`win-msvc-release`, `48 kHz` / `128-sample` buffer):
 
 ### Option A — Portable Windows x64 Release
 Download the latest prebuilt Windows x64 suite (Studio, Bridge, CLI, CLAP/VST3/Standalone plugins, and C11 OEM SDK) from:
-- **[Latest Release (`auralyze-v2.0.1-win64.zip`)](https://github.com/AnantSharmaDev768/auralyze-v2/releases/latest)**
+- **[Latest Release (`auralyze-v2.0.2-win64.zip`)](https://github.com/AnantSharmaDev768/auralyze-v2/releases/latest)**
 
 Unzip and run `auralyze_studio.exe` for standalone playback, or follow the 4-step VB-Cable setup below to process all Windows desktop audio system-wide.
 
@@ -105,18 +106,19 @@ To skip optional host targets, toggle CMake options such as `-DAURALYZE_BUILD_CL
 ### Auralyze Studio (`hosts/studio/auralyze_studio.exe`)
 - **Interactive 8-Band Parametric EQ Canvas**: Drag nodes directly on the log-frequency plot (left-drag frequency/gain, right-click enable/disable, scroll wheel Q-factor) alongside an AutoEQ `.txt` loader and editor.
 - **Native Win32 File Dialogs & Drag-and-Drop**: Pick `.wav` / `.mp3` / `.flac` audio tracks or AutoEQ `.txt` profiles via native Windows Open File dialogs (`comdlg32`) or drag-and-drop directly onto the Studio window.
-- **2048-Point Lock-Free FFT Spectrum Analyzer**: Audio-thread samples stream through a lock-free `SpscQueue` (or directly from the live WASAPI bridge in `v2.0.1`) to a Hann-windowed 2048-point FFT overlaid behind the EQ curve, paired with peak input/output meters, limiter gain-reduction meters, and dry/wet RMS readouts.
+- **2048-Point Lock-Free FFT Spectrum Analyzer**: Audio-thread samples stream through a lock-free `SpscQueue` (or directly from the live WASAPI bridge) to a Hann-windowed 2048-point FFT overlaid behind the EQ curve, paired with peak input/output meters, limiter gain-reduction meters, and dry/wet RMS readouts.
 - **10-Step Personal Sound Wizard**: Guided A/B preference calibration across sub-bass, warmth, presence, air, crossfeed, and loudness compensation, applying the personalized profile while preserving the loaded headphone AutoEQ stage.
 - **8-Trial Blind Loudness-Matched A/B Test**: Randomized X/Y blind comparison with loudness matching enabled and exact one-sided binomial `p`-value statistical evaluation.
-- **System-Wide Sync & Live Bridge FFT (`v2.0.1`)**: Toggle **System-Wide Sync** in the top strip to publish live EQ, AutoEQ, crossfeed, bypass, and limiter changes over lock-free shared memory (`Local\AuralyzeV2ControlV2`), display live bridge telemetry (`[Bridge Live]`), and stream post-processed system audio into Studio's 2048-pt FFT spectrum analyzer.
+- **System-Wide Sync & Live Bridge FFT**: Toggle **System-Wide Sync** in the top strip to publish live EQ, AutoEQ, crossfeed, bypass, and limiter changes over wait-free shared memory (`Local\AuralyzeV2ControlV3`), display live bridge telemetry (`[Bridge Live]`), and stream post-processed system audio into Studio's 2048-pt FFT spectrum analyzer.
 
 ### System-Wide WASAPI Bridge (`hosts/bridge/auralyze_bridge.exe`)
-- **Lock-Free Seqlock & Audio Ring Shared-Memory IPC (`SharedControlChannel`)**: Transfers `ControlPayload` (Studio → Bridge) and `TelemetrySnapshot` (Bridge → Studio) via lock-free odd/even sequence counters (`std::atomic<uint64_t>`), plus live post-processed mono audio (`v2.0.1`) through an 8192-sample power-of-two SPSC ring buffer inside Windows named shared memory (`Local\AuralyzeV2ControlV2`) with zero locks or heap allocations on the real-time audio callback thread.
-- **Pure-C11 DSP Execution via `auralyze_c.dll`**: The WASAPI duplex audio callback reads capture frames, polls seqlock updates, invokes `auralyze_process_f32_interleaved(...)` inside `auralyze_c.dll`, and writes processed stereo frames directly to the output playback device.
+- **Wait-Free UB-Free Triple-Buffer & Audio Ring IPC (`SharedControlChannel`)**: Transfers `ControlPayload` (Studio → Bridge) and `TelemetrySnapshot` (Bridge → Studio) using wait-free, O(1) `TripleBuffer<T>` slots (`Local\AuralyzeV2ControlV3`) with zero concurrent slot access and zero spin loops, alongside an 8192-sample power-of-two SPSC ring buffer for live post-processed mono FFT audio.
+- **Pure-C11 DSP Execution via `auralyze_c.dll`**: The WASAPI duplex audio callback reads capture frames, polls triple-buffer updates, invokes `auralyze_process_f32_interleaved(...)` inside `auralyze_c.dll`, and writes processed stereo frames directly to the output playback device.
+- **Soak Diagnostics (`--soak`)**: Tracks lock-free `std::atomic<uint64_t>` callback counters (`callbacks_total`, `capture_frames_total`, `render_frames_total`, `underrun_count`, `overrun_count`, `max_callback_us`, `last_control_seq`) and reports periodic clock-drift telemetry to stdout and optional CSV (`--soak-log`).
 - **CLI Usage**:
   - `auralyze_bridge --list` — List available WASAPI capture (`--in`) and playback (`--out`) devices.
-  - `auralyze_bridge --self-test` — Verify seqlock IPC and `auralyze_c.dll` brickwall limiting offline.
-  - `auralyze_bridge --in "<capture>" --out "<playback>" [--sr 48000] [--period-ms 20]` — Run the live WASAPI duplex bridge.
+  - `auralyze_bridge --self-test` — Verify triple-buffer IPC and `auralyze_c.dll` brickwall limiting offline.
+  - `auralyze_bridge --in "<capture>" --out "<playback>" [--sr 48000] [--period-ms 20] [--soak] [--soak-interval 10] [--soak-log soak.csv]` — Run the live WASAPI duplex bridge with optional drift logging.
 
 ### 4-Step VB-Cable System-Wide Windows Setup
 Route all Windows desktop audio (browsers, Spotify, games, media players) through Auralyze v2 in real time:
@@ -139,9 +141,11 @@ Route all Windows desktop audio (browsers, Spotify, games, media players) throug
 | `Auralyze DSP.exe` | `hosts/clap/Auralyze DSP.exe` | Standalone WASAPI plugin host |
 | `auralyze_studio.exe` | `hosts/studio/auralyze_studio.exe` | Interactive Dear ImGui Studio with live FFT, calibration & IPC sync |
 
-## Documentation & License
+## Documentation & Licensing
 
 - [OEM / B2B C11 SDK Integration Guide](docs/SDK_INTEGRATION.md)
 - [Public C11 Header](core/include/auralyze/auralyze_c_api.h)
 - [Changelog](CHANGELOG.md)
 - [MIT License](LICENSE)
+- [Licensing Overview](LICENSING.md)
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md)

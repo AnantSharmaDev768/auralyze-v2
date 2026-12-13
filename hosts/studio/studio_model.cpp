@@ -710,6 +710,7 @@ void StudioModel::publish_bridge_state() noexcept
     }
 
     auralyze::ipc::ControlPayload payload{};
+    payload.sequence = ++control_publish_seq_;
     payload.master_bypass = master_bypass_ ? 1 : 0;
     payload.loudness_match_bypass = loudness_match_bypass_ ? 1 : 0;
     payload.crossfeed_mode = static_cast<std::uint8_t>(crossfeed_mode_);
