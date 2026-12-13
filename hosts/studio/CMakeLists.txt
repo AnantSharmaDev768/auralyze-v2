@@ -112,6 +112,17 @@ target_compile_options(auralyze_studio_model
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic -Werror>
 )
 
+if(AURALYZE_BUILD_BRIDGE AND TARGET auralyze_ipc)
+    target_link_libraries(auralyze_studio_model
+        PUBLIC
+            auralyze_ipc
+    )
+    target_compile_definitions(auralyze_studio_model
+        PUBLIC
+            AURALYZE_HAS_IPC=1
+    )
+endif()
+
 add_executable(auralyze_studio
     main.cpp
 )
@@ -132,3 +143,12 @@ target_compile_options(auralyze_studio
         $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX>
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic -Werror>
 )
+
+if(WIN32 AND AURALYZE_BUILD_BRIDGE AND TARGET auralyze_c)
+    add_custom_command(TARGET auralyze_studio POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:auralyze_c>
+            $<TARGET_FILE_DIR:auralyze_studio>
+        COMMENT "Copying auralyze_c.dll next to auralyze_studio"
+    )
+endif()

@@ -18,6 +18,7 @@ option(AURALYZE_BUILD_CLI "Build Auralyze CLI host" ON)
 option(AURALYZE_BUILD_PLUGIN_HOST "Build Auralyze CLAP/VST3/Standalone plugin host" ON)
 option(AURALYZE_BUILD_STUDIO "Build Auralyze Dear ImGui desktop studio" ON)
 option(AURALYZE_BUILD_C_SDK "Build Auralyze C11 shared SDK (auralyze_c)" ON)
+option(AURALYZE_BUILD_BRIDGE "Build Auralyze system-wide WASAPI bridge and shared IPC" ON)
 
 add_subdirectory(core)
 
@@ -27,6 +28,10 @@ endif()
 
 if(AURALYZE_BUILD_PLUGIN_HOST)
     add_subdirectory(hosts/clap)
+endif()
+
+if(AURALYZE_BUILD_BRIDGE AND AURALYZE_BUILD_C_SDK)
+    add_subdirectory(hosts/bridge)
 endif()
 
 if(AURALYZE_BUILD_STUDIO)

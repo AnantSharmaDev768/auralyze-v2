@@ -450,8 +450,24 @@ int main()
             {
                 model.set_limiter_params(static_cast<double>(ceiling), static_cast<double>(release));
             }
+            ImGui::SameLine();
 
-            const auralyze::EngineTelemetry tel = model.latest_telemetry();
+            bool sync_bridge = model.sync_to_bridge();
+            if (ImGui::Checkbox("System-Wide Sync", &sync_bridge))
+            {
+                model.set_sync_to_bridge(sync_bridge);
+            }
+            ImGui::SameLine();
+            if (model.bridge_active())
+            {
+                ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.45f, 1.0f), "[Bridge Live]");
+            }
+            else
+            {
+                ImGui::TextColored(ImVec4(0.60f, 0.63f, 0.68f, 1.0f), "[Bridge Offline]");
+            }
+
+            const auralyze::EngineTelemetry tel = model.active_telemetry();
             draw_peak_meter_bar("In:", tel.input_peak_dbfs, 110.0f);
             ImGui::SameLine(0.0f, 16.0f);
             draw_peak_meter_bar("Out:", tel.output_peak_dbfs, 110.0f);

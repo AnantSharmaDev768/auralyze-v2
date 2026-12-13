@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <new>
@@ -104,6 +105,14 @@ void StudioModel::init(double sample_rate, std::size_t num_channels) noexcept
     catch (...)
     {
     }
+
+#if defined(AURALYZE_HAS_IPC)
+    (void)ipc_channel_.open_or_create();
+    if (sync_to_bridge_)
+    {
+        publish_bridge_state();
+    }
+#endif
 }
 
 void StudioModel::start_live_audio() noexcept
@@ -159,6 +168,9 @@ void StudioModel::shutdown() noexcept
     }
     live_audio_active_ = false;
     stop_headless_thread();
+#if defined(AURALYZE_HAS_IPC)
+    ipc_channel_.close();
+#endif
 }
 
 void StudioModel::audio_thread_loop() noexcept
@@ -232,6 +244,7 @@ void StudioModel::set_master_bypass(bool bypassed) noexcept
     {
         (void)engine_->set_master_bypass(bypassed);
     }
+    publish_bridge_state();
 }
 
 void StudioModel::set_loudness_match_bypass(bool enabled) noexcept
@@ -241,35 +254,35 @@ void StudioModel::set_loudness_match_bypass(bool enabled) noexcept
     {
         (void)engine_->set_loudness_match_bypass(enabled);
     }
+    publish_bridge_state();
 }
 
 void StudioModel::set_crossfeed_mode(int mode) noexcept
 {
     crossfeed_mode_ = std::clamp(mode, 0, 3);
-    if (!engine_)
+    if (engine_)
     {
-        return;
+        switch (crossfeed_mode_)
+        {
+        case 1:
+            (void)engine_->crossfeed().set_bypass(false);
+            (void)engine_->crossfeed().set_preset(CrossfeedPreset::Subtle);
+            break;
+        case 2:
+            (void)engine_->crossfeed().set_bypass(false);
+            (void)engine_->crossfeed().set_preset(CrossfeedPreset::Medium);
+            break;
+        case 3:
+            (void)engine_->crossfeed().set_bypass(false);
+            (void)engine_->crossfeed().set_preset(CrossfeedPreset::Strong);
+            break;
+        case 0:
+        default:
+            (void)engine_->crossfeed().set_bypass(true);
+            break;
+        }
     }
-
-    switch (crossfeed_mode_)
-    {
-    case 1:
-        (void)engine_->crossfeed().set_bypass(false);
-        (void)engine_->crossfeed().set_preset(CrossfeedPreset::Subtle);
-        break;
-    case 2:
-        (void)engine_->crossfeed().set_bypass(false);
-        (void)engine_->crossfeed().set_preset(CrossfeedPreset::Medium);
-        break;
-    case 3:
-        (void)engine_->crossfeed().set_bypass(false);
-        (void)engine_->crossfeed().set_preset(CrossfeedPreset::Strong);
-        break;
-    case 0:
-    default:
-        (void)engine_->crossfeed().set_bypass(true);
-        break;
-    }
+    publish_bridge_state();
 }
 
 void StudioModel::set_limiter_params(double ceiling_db, double release_ms) noexcept
@@ -280,6 +293,7 @@ void StudioModel::set_limiter_params(double ceiling_db, double release_ms) noexc
     {
         (void)engine_->limiter().set_params({ceiling_db_, release_ms_});
     }
+    publish_bridge_state();
 }
 
 void StudioModel::set_personal_preamp_db(double preamp_db) noexcept
@@ -289,6 +303,7 @@ void StudioModel::set_personal_preamp_db(double preamp_db) noexcept
     {
         (void)engine_->personal_eq().set_preamp_db(personal_preamp_db_);
     }
+    publish_bridge_state();
 }
 
 void StudioModel::set_personal_band(std::size_t band_idx,
@@ -316,6 +331,7 @@ void StudioModel::set_personal_band(std::size_t band_idx,
     {
         (void)engine_->personal_eq().set_band(band_idx, cfg);
     }
+    publish_bridge_state();
 }
 
 bool StudioModel::load_autoeq_from_text(std::string_view autoeq_text) noexcept
@@ -342,6 +358,7 @@ bool StudioModel::load_autoeq_from_text(std::string_view autoeq_text) noexcept
 
     try
     {
+        autoeq_raw_text_.assign(autoeq_text.data(), autoeq_text.size());
         char buf[128]{};
         std::snprintf(buf,
                       sizeof(buf),
@@ -353,6 +370,7 @@ bool StudioModel::load_autoeq_from_text(std::string_view autoeq_text) noexcept
     catch (...)
     {
     }
+    publish_bridge_state();
     return applied;
 }
 
@@ -548,6 +566,7 @@ void StudioModel::apply_calibrated_profile() noexcept
         set_master_bypass(false);
         prof.apply_to_engine(*engine_, false);
     }
+    publish_bridge_state();
 }
 
 void StudioModel::start_blind_ab(std::uint64_t seed, std::size_t num_trials) noexcept
@@ -577,6 +596,101 @@ void StudioModel::submit_blind_vote(bool chose_x) noexcept
 EngineTelemetry StudioModel::latest_telemetry() const noexcept
 {
     return engine_ ? engine_->telemetry() : EngineTelemetry{};
+}
+
+void StudioModel::set_sync_to_bridge(bool enabled) noexcept
+{
+    sync_to_bridge_ = enabled;
+#if defined(AURALYZE_HAS_IPC)
+    if (sync_to_bridge_)
+    {
+        if (!ipc_channel_.is_open())
+        {
+            (void)ipc_channel_.open_or_create();
+        }
+        publish_bridge_state();
+    }
+#endif
+}
+
+bool StudioModel::bridge_active() const noexcept
+{
+#if defined(AURALYZE_HAS_IPC)
+    if (!ipc_channel_.is_open())
+    {
+        return false;
+    }
+    auralyze::ipc::TelemetrySnapshot snap{};
+    return ipc_channel_.read_telemetry(snap) && (snap.bridge_active != 0);
+#else
+    return false;
+#endif
+}
+
+EngineTelemetry StudioModel::active_telemetry() const noexcept
+{
+#if defined(AURALYZE_HAS_IPC)
+    if (sync_to_bridge_ && ipc_channel_.is_open())
+    {
+        auralyze::ipc::TelemetrySnapshot snap{};
+        if (ipc_channel_.read_telemetry(snap) && snap.bridge_active != 0)
+        {
+            EngineTelemetry tel{};
+            tel.input_peak_dbfs = snap.input_peak_dbfs;
+            tel.output_peak_dbfs = snap.output_peak_dbfs;
+            tel.limiter_gr_db = snap.limiter_gr_db;
+            tel.dry_rms_dbfs = snap.dry_rms_dbfs;
+            tel.wet_rms_dbfs = snap.wet_rms_dbfs;
+            tel.ab_match_gain_db = snap.ab_match_gain_db;
+            return tel;
+        }
+    }
+#endif
+    return latest_telemetry();
+}
+
+void StudioModel::publish_bridge_state() noexcept
+{
+#if defined(AURALYZE_HAS_IPC)
+    if (!sync_to_bridge_)
+    {
+        return;
+    }
+    if (!ipc_channel_.is_open() && !ipc_channel_.open_or_create())
+    {
+        return;
+    }
+
+    auralyze::ipc::ControlPayload payload{};
+    payload.master_bypass = master_bypass_ ? 1 : 0;
+    payload.loudness_match_bypass = loudness_match_bypass_ ? 1 : 0;
+    payload.crossfeed_mode = static_cast<std::uint8_t>(crossfeed_mode_);
+    payload.limiter_ceiling_db = ceiling_db_;
+    payload.limiter_release_ms = release_ms_;
+    payload.personal_preamp_db = personal_preamp_db_;
+    payload.personal_band_count = static_cast<std::uint32_t>(kPersonalBands);
+
+    for (std::size_t i = 0; i < kPersonalBands; ++i)
+    {
+        payload.personal_bands[i].enabled = personal_bands_[i].enabled ? 1 : 0;
+        payload.personal_bands[i].filter_type =
+            static_cast<std::uint8_t>(personal_bands_[i].params.type);
+        payload.personal_bands[i].freq_hz = personal_bands_[i].params.freq_hz;
+        payload.personal_bands[i].q = personal_bands_[i].params.q;
+        payload.personal_bands[i].gain_db = personal_bands_[i].params.gain_db;
+    }
+
+    if (!autoeq_raw_text_.empty())
+    {
+        const std::size_t copy_len =
+            std::min(autoeq_raw_text_.size(), auralyze::ipc::kIpcMaxAutoEqBytes - 1);
+        std::memcpy(payload.autoeq_text, autoeq_raw_text_.data(), copy_len);
+        payload.autoeq_text[copy_len] = '\0';
+        payload.autoeq_text_len = static_cast<std::uint32_t>(copy_len);
+    }
+
+    ipc_channel_.publish_control(payload);
+#endif
 }
 
 const EqBandConfig& StudioModel::personal_band(std::size_t band_idx) const noexcept

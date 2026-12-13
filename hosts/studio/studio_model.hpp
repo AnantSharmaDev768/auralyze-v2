@@ -6,6 +6,10 @@
 #include "auralyze/personal_calibrator.hpp"
 #include "spectrum_analyzer.hpp"
 
+#if defined(AURALYZE_HAS_IPC)
+    #include "shared_ipc.hpp"
+#endif
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -92,6 +96,12 @@ public:
 
     [[nodiscard]] EngineTelemetry latest_telemetry() const noexcept;
 
+    // System-wide WASAPI bridge sync
+    void set_sync_to_bridge(bool enabled) noexcept;
+    [[nodiscard]] bool sync_to_bridge() const noexcept { return sync_to_bridge_; }
+    [[nodiscard]] bool bridge_active() const noexcept;
+    [[nodiscard]] EngineTelemetry active_telemetry() const noexcept;
+
     [[nodiscard]] double sample_rate() const noexcept { return sample_rate_; }
     [[nodiscard]] bool master_bypass() const noexcept { return master_bypass_; }
     [[nodiscard]] bool loudness_match_bypass() const noexcept { return loudness_match_bypass_; }
@@ -107,6 +117,7 @@ public:
 private:
     void audio_thread_loop() noexcept;
     void stop_headless_thread() noexcept;
+    void publish_bridge_state() noexcept;
 
     std::unique_ptr<AuralyzeEngine> engine_;
     SpectrumAnalyzer spectrum_analyzer_{};
@@ -127,8 +138,14 @@ private:
 
     std::array<EqBandConfig, kPersonalBands> personal_bands_{};
     AutoEqPreset autoeq_preset_{};
+    std::string autoeq_raw_text_{};
     std::string autoeq_status_{"No AutoEQ preset loaded"};
     std::string fallback_audio_status_{"Headless preview mode"};
+
+    bool sync_to_bridge_{true};
+#if defined(AURALYZE_HAS_IPC)
+    auralyze::ipc::SharedControlChannel ipc_channel_{};
+#endif
 
     PreferenceCalibrator calibrator_{};
     bool calibration_audition_b_{false};

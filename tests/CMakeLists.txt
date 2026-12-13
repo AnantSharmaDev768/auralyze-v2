@@ -76,3 +76,19 @@ if(AURALYZE_BUILD_C_SDK AND TARGET auralyze_c)
 
     add_test(NAME CApiPureC11Test COMMAND test_c_api)
 endif()
+
+if(AURALYZE_BUILD_BRIDGE AND TARGET auralyze_ipc AND TARGET auralyze_bridge)
+    target_sources(auralyze_tests PRIVATE test_ipc_bridge.cpp)
+    target_link_libraries(auralyze_tests PRIVATE auralyze_ipc)
+
+    if(WIN32 AND TARGET auralyze_c)
+        add_custom_command(TARGET auralyze_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:auralyze_c>
+                $<TARGET_FILE_DIR:auralyze_tests>
+            COMMENT "Copying auralyze_c.dll next to auralyze_tests"
+        )
+    endif()
+
+    add_test(NAME BridgeSelfTest COMMAND auralyze_bridge --self-test)
+endif()
