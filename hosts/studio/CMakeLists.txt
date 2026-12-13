@@ -25,6 +25,15 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(imgui)
 
+FetchContent_Declare(
+    miniaudio
+    GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+    SOURCE_SUBDIR cmake_skip
+)
+FetchContent_MakeAvailable(miniaudio)
+
 if(NOT WIN32)
     find_package(OpenGL REQUIRED)
 endif()
@@ -57,8 +66,24 @@ target_compile_features(auralyze_imgui
         cxx_std_20
 )
 
+add_library(auralyze_miniaudio STATIC
+    miniaudio_impl.cpp
+)
+
+target_include_directories(auralyze_miniaudio
+    SYSTEM PUBLIC
+        ${miniaudio_SOURCE_DIR}
+)
+
+if(UNIX AND NOT APPLE)
+    target_link_libraries(auralyze_miniaudio PUBLIC dl pthread m)
+elseif(WIN32)
+    target_link_libraries(auralyze_miniaudio PUBLIC ole32)
+endif()
+
 add_library(auralyze_studio_model STATIC
     studio_model.cpp
+    audio_player.cpp
 )
 
 target_include_directories(auralyze_studio_model
@@ -69,6 +94,8 @@ target_include_directories(auralyze_studio_model
 target_link_libraries(auralyze_studio_model
     PUBLIC
         auralyze::core
+    PRIVATE
+        auralyze_miniaudio
 )
 
 target_compile_features(auralyze_studio_model

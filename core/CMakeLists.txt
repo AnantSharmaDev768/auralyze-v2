@@ -6,6 +6,7 @@ add_library(auralyze_core STATIC
     src/crossfeed.cpp
     src/limiter.cpp
     src/engine.cpp
+    src/personal_calibrator.cpp
 )
 
 add_library(auralyze::core ALIAS auralyze_core)

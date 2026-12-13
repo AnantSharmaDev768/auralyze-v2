@@ -1,11 +1,14 @@
 #pragma once
 
+#include "audio_player.hpp"
 #include "auralyze/autoeq_parser.hpp"
 #include "auralyze/engine.hpp"
+#include "auralyze/personal_calibrator.hpp"
 
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
@@ -29,6 +32,7 @@ public:
     StudioModel& operator=(StudioModel&&) = delete;
 
     void init(double sample_rate = 48000.0, std::size_t num_channels = 2) noexcept;
+    void start_live_audio() noexcept;
     void shutdown() noexcept;
 
     void set_master_bypass(bool bypassed) noexcept;
@@ -54,8 +58,30 @@ public:
                                              double max_freq_ratio = 1.25,
                                              double max_gain_db = 3.0) const noexcept;
 
+    // Live audio player controls
+    [[nodiscard]] bool load_audio_file(std::string_view path) noexcept;
+    void set_audio_playing(bool playing) noexcept;
+    [[nodiscard]] bool is_audio_playing() const noexcept;
     void set_preview_tone(bool enabled) noexcept;
     [[nodiscard]] bool preview_tone_enabled() const noexcept;
+    [[nodiscard]] bool is_live_audio_active() const noexcept;
+    [[nodiscard]] const std::string& audio_status() const noexcept;
+
+    // 10-step Personal Sound Wizard
+    void start_calibration() noexcept;
+    void audition_calibration_candidate(bool use_b) noexcept;
+    void submit_calibration_choice(AbChoice choice) noexcept;
+    void apply_calibrated_profile() noexcept;
+    [[nodiscard]] const PreferenceCalibrator& calibrator() const noexcept { return calibrator_; }
+    [[nodiscard]] bool calibration_audition_b() const noexcept { return calibration_audition_b_; }
+
+    // 8-trial Blind Loudness-Matched A/B
+    void start_blind_ab(std::uint64_t seed = 0xA02A17E2026ULL,
+                        std::size_t num_trials = 8) noexcept;
+    void audition_blind_slot(bool listen_x) noexcept;
+    void submit_blind_vote(bool chose_x) noexcept;
+    [[nodiscard]] const BlindAbSession& blind_ab() const noexcept { return blind_ab_; }
+    [[nodiscard]] bool blind_listening_x() const noexcept { return blind_listening_x_; }
 
     [[nodiscard]] EngineTelemetry latest_telemetry() const noexcept;
 
@@ -73,11 +99,14 @@ public:
 
 private:
     void audio_thread_loop() noexcept;
+    void stop_headless_thread() noexcept;
 
     std::unique_ptr<AuralyzeEngine> engine_;
+    std::unique_ptr<AudioPlayer> audio_player_;
     std::thread audio_thread_;
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> preview_tone_enabled_{false};
+    bool live_audio_active_{false};
 
     double sample_rate_{48000.0};
     std::size_t num_channels_{2};
@@ -91,6 +120,13 @@ private:
     std::array<EqBandConfig, kPersonalBands> personal_bands_{};
     AutoEqPreset autoeq_preset_{};
     std::string autoeq_status_{"No AutoEQ preset loaded"};
+    std::string fallback_audio_status_{"Headless preview mode"};
+
+    PreferenceCalibrator calibrator_{};
+    bool calibration_audition_b_{false};
+
+    BlindAbSession blind_ab_{};
+    bool blind_listening_x_{true};
 };
 
 } // namespace auralyze::studio

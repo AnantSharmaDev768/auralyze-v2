@@ -8,6 +8,7 @@ add_executable(auralyze_tests
     test_crossfeed.cpp
     test_limiter.cpp
     test_engine.cpp
+    test_personal_calibrator.cpp
 )
 
 target_link_libraries(auralyze_tests

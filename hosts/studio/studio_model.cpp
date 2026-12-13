@@ -100,17 +100,62 @@ void StudioModel::init(double sample_rate, std::size_t num_channels) noexcept
     }
     catch (...)
     {
-        // Headless fallback if thread creation fails
     }
 }
 
-void StudioModel::shutdown() noexcept
+void StudioModel::start_live_audio() noexcept
+{
+    if (!engine_)
+    {
+        init(sample_rate_, num_channels_);
+    }
+    if (!engine_)
+    {
+        return;
+    }
+
+    stop_headless_thread();
+
+    if (!audio_player_)
+    {
+        audio_player_.reset(new (std::nothrow) AudioPlayer(engine_.get()));
+    }
+    if (audio_player_ && audio_player_->start())
+    {
+        live_audio_active_ = true;
+        audio_player_->set_test_tone(preview_tone_enabled_.load(std::memory_order_relaxed));
+        return;
+    }
+
+    live_audio_active_ = false;
+    stop_requested_.store(false, std::memory_order_release);
+    try
+    {
+        audio_thread_ = std::thread([this]() { audio_thread_loop(); });
+    }
+    catch (...)
+    {
+    }
+}
+
+void StudioModel::stop_headless_thread() noexcept
 {
     stop_requested_.store(true, std::memory_order_release);
     if (audio_thread_.joinable())
     {
         audio_thread_.join();
     }
+}
+
+void StudioModel::shutdown() noexcept
+{
+    if (audio_player_)
+    {
+        audio_player_->stop();
+        audio_player_.reset();
+    }
+    live_audio_active_ = false;
+    stop_headless_thread();
 }
 
 void StudioModel::audio_thread_loop() noexcept
@@ -378,14 +423,130 @@ int StudioModel::find_nearest_band_node(double freq_hz,
     return best_idx;
 }
 
+bool StudioModel::load_audio_file(std::string_view path) noexcept
+{
+    if (!audio_player_)
+    {
+        return false;
+    }
+    return audio_player_->load_audio_file(path);
+}
+
+void StudioModel::set_audio_playing(bool playing) noexcept
+{
+    if (audio_player_)
+    {
+        audio_player_->set_playing(playing);
+    }
+}
+
+bool StudioModel::is_audio_playing() const noexcept
+{
+    return audio_player_ ? audio_player_->is_playing() : false;
+}
+
 void StudioModel::set_preview_tone(bool enabled) noexcept
 {
     preview_tone_enabled_.store(enabled, std::memory_order_relaxed);
+    if (audio_player_)
+    {
+        audio_player_->set_test_tone(enabled);
+        if (enabled && !audio_player_->has_file_loaded())
+        {
+            audio_player_->set_playing(true);
+        }
+    }
 }
 
 bool StudioModel::preview_tone_enabled() const noexcept
 {
     return preview_tone_enabled_.load(std::memory_order_relaxed);
+}
+
+bool StudioModel::is_live_audio_active() const noexcept
+{
+    return live_audio_active_ && audio_player_ && audio_player_->is_device_running();
+}
+
+const std::string& StudioModel::audio_status() const noexcept
+{
+    return audio_player_ ? audio_player_->status_text() : fallback_audio_status_;
+}
+
+void StudioModel::start_calibration() noexcept
+{
+    calibrator_.reset();
+    audition_calibration_candidate(false);
+}
+
+void StudioModel::audition_calibration_candidate(bool use_b) noexcept
+{
+    calibration_audition_b_ = use_b;
+    if (!engine_)
+    {
+        return;
+    }
+
+    const PersonalProfile cand = use_b ? calibrator_.candidate_b() : calibrator_.candidate_a();
+    set_master_bypass(false);
+    cand.apply_to_engine(*engine_, false);
+}
+
+void StudioModel::submit_calibration_choice(AbChoice choice) noexcept
+{
+    calibrator_.submit_choice(choice);
+    if (!calibrator_.is_complete())
+    {
+        audition_calibration_candidate(false);
+    }
+}
+
+void StudioModel::apply_calibrated_profile() noexcept
+{
+    const PersonalProfile prof = calibrator_.final_profile();
+    const auto bands = prof.to_eq_bands();
+
+    personal_preamp_db_ = prof.loudness_comp_preamp_db;
+    for (std::size_t i = 0; i < bands.size(); ++i)
+    {
+        personal_bands_[i] = bands[i];
+    }
+    for (std::size_t i = bands.size(); i < kPersonalBands; ++i)
+    {
+        personal_bands_[i].enabled = false;
+        personal_bands_[i].params.gain_db = 0.0;
+    }
+    crossfeed_mode_ = prof.crossfeed_mode;
+
+    if (engine_)
+    {
+        set_master_bypass(false);
+        prof.apply_to_engine(*engine_, false);
+    }
+}
+
+void StudioModel::start_blind_ab(std::uint64_t seed, std::size_t num_trials) noexcept
+{
+    blind_ab_.start(seed, num_trials);
+    set_loudness_match_bypass(true);
+    audition_blind_slot(true);
+}
+
+void StudioModel::audition_blind_slot(bool listen_x) noexcept
+{
+    blind_listening_x_ = listen_x;
+    const bool x_is_proc = blind_ab_.current_trial_x_is_processed();
+    const bool want_processed = listen_x ? x_is_proc : !x_is_proc;
+    set_master_bypass(!want_processed);
+}
+
+void StudioModel::submit_blind_vote(bool chose_x) noexcept
+{
+    blind_ab_.submit_vote(chose_x);
+    if (!blind_ab_.is_complete())
+    {
+        audition_blind_slot(true);
+    }
 }
 
 EngineTelemetry StudioModel::latest_telemetry() const noexcept
