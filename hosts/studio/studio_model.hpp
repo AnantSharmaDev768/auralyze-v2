@@ -4,6 +4,7 @@
 #include "auralyze/autoeq_parser.hpp"
 #include "auralyze/engine.hpp"
 #include "auralyze/personal_calibrator.hpp"
+#include "spectrum_analyzer.hpp"
 
 #include <array>
 #include <atomic>
@@ -58,7 +59,7 @@ public:
                                              double max_freq_ratio = 1.25,
                                              double max_gain_db = 3.0) const noexcept;
 
-    // Live audio player controls
+    // Live audio player & spectrum controls
     [[nodiscard]] bool load_audio_file(std::string_view path) noexcept;
     void set_audio_playing(bool playing) noexcept;
     [[nodiscard]] bool is_audio_playing() const noexcept;
@@ -66,6 +67,12 @@ public:
     [[nodiscard]] bool preview_tone_enabled() const noexcept;
     [[nodiscard]] bool is_live_audio_active() const noexcept;
     [[nodiscard]] const std::string& audio_status() const noexcept;
+
+    [[nodiscard]] SpectrumAnalyzer& spectrum_analyzer() noexcept { return spectrum_analyzer_; }
+    [[nodiscard]] const SpectrumAnalyzer& spectrum_analyzer() const noexcept
+    {
+        return spectrum_analyzer_;
+    }
 
     // 10-step Personal Sound Wizard
     void start_calibration() noexcept;
@@ -102,6 +109,7 @@ private:
     void stop_headless_thread() noexcept;
 
     std::unique_ptr<AuralyzeEngine> engine_;
+    SpectrumAnalyzer spectrum_analyzer_{};
     std::unique_ptr<AudioPlayer> audio_player_;
     std::thread audio_thread_;
     std::atomic<bool> stop_requested_{false};

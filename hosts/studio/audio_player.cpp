@@ -1,4 +1,5 @@
 #include "audio_player.hpp"
+#include "file_dialog.hpp"
 
 #ifdef _MSC_VER
     #pragma warning(push, 0)
@@ -39,8 +40,9 @@ constexpr std::size_t kScratchFrames = 4096;
 
 struct AudioPlayer::Impl
 {
-    explicit Impl(AuralyzeEngine* eng) noexcept
+    Impl(AuralyzeEngine* eng, SpectrumAnalyzer* spec) noexcept
         : engine(eng)
+        , spectrum(spec)
     {
     }
 
@@ -124,7 +126,6 @@ struct AudioPlayer::Impl
                 for (ma_uint32 n = 0; n < chunk; ++n)
                 {
                     const double t = static_cast<double>(base_phase + n) / static_cast<double>(kSampleRate);
-                    // Gentle warm stereo audition chord + subtle high-frequency sheen
                     const double base =
                         0.08 * std::sin(2.0 * std::numbers::pi * 110.0 * t) +
                         0.06 * std::sin(2.0 * std::numbers::pi * 220.0 * t) +
@@ -159,8 +160,14 @@ struct AudioPlayer::Impl
             float* dst = out_f32 + static_cast<std::size_t>(processed) * kChannels;
             for (ma_uint32 n = 0; n < chunk; ++n)
             {
-                dst[n * 2 + 0] = self->planar_scratch[0][n];
-                dst[n * 2 + 1] = self->planar_scratch[1][n];
+                const float l = self->planar_scratch[0][n];
+                const float r = self->planar_scratch[1][n];
+                dst[n * 2 + 0] = l;
+                dst[n * 2 + 1] = r;
+                if (self->spectrum != nullptr)
+                {
+                    self->spectrum->push_sample(0.5f * (l + r));
+                }
             }
 
             processed += chunk;
@@ -169,6 +176,7 @@ struct AudioPlayer::Impl
     }
 
     AuralyzeEngine* engine{nullptr};
+    SpectrumAnalyzer* spectrum{nullptr};
     ma_device device{};
     ma_decoder decoder{};
     bool device_initialized{false};
@@ -189,8 +197,8 @@ struct AudioPlayer::Impl
     std::string status{"Audio stopped"};
 };
 
-AudioPlayer::AudioPlayer(AuralyzeEngine* engine) noexcept
-    : impl_(new (std::nothrow) Impl(engine))
+AudioPlayer::AudioPlayer(AuralyzeEngine* engine, SpectrumAnalyzer* spectrum) noexcept
+    : impl_(new (std::nothrow) Impl(engine, spectrum))
 {
 }
 
@@ -281,7 +289,21 @@ void AudioPlayer::stop() noexcept
 
 bool AudioPlayer::load_audio_file(std::string_view path) noexcept
 {
-    if (!impl_ || path.empty())
+    if (!impl_)
+    {
+        return false;
+    }
+
+    std::string clean_path;
+    try
+    {
+        clean_path = sanitize_path(path);
+    }
+    catch (...)
+    {
+        return false;
+    }
+    if (clean_path.empty())
     {
         return false;
     }
@@ -302,15 +324,14 @@ bool AudioPlayer::load_audio_file(std::string_view path) noexcept
     bool ok = false;
     try
     {
-        const std::string path_str(path);
         const ma_decoder_config dec_cfg =
             ma_decoder_config_init(ma_format_f32, kChannels, kSampleRate);
-        if (ma_decoder_init_file(path_str.c_str(), &dec_cfg, &impl_->decoder) == MA_SUCCESS)
+        if (ma_decoder_init_file(clean_path.c_str(), &dec_cfg, &impl_->decoder) == MA_SUCCESS)
         {
             impl_->decoder_initialized = true;
             impl_->has_file.store(true, std::memory_order_release);
             impl_->playing.store(true, std::memory_order_release);
-            impl_->status = "Loaded: " + path_str;
+            impl_->status = "Loaded: " + clean_path;
             ok = true;
         }
         else

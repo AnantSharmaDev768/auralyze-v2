@@ -1,3 +1,4 @@
+#include "file_dialog.hpp"
 #include "studio_model.hpp"
 
 #include <GLFW/glfw3.h>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <string_view>
 
 namespace
 {
@@ -21,6 +23,83 @@ constexpr double kMaxFreqHz = 20000.0;
 constexpr double kMinPlotDb = -18.0;
 constexpr double kMaxPlotDb = 18.0;
 constexpr std::size_t kCurvePoints = 128;
+
+constexpr char kAudioFileFilter[] =
+    "Audio Files (*.wav;*.mp3;*.flac)\0*.wav;*.mp3;*.flac\0All Files (*.*)\0*.*\0";
+constexpr char kAutoEqFileFilter[] =
+    "AutoEQ Text (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+
+struct DropContext
+{
+    auralyze::studio::StudioModel* model{nullptr};
+    std::array<char, 512>* audio_path_buf{nullptr};
+    std::array<char, 512>* autoeq_path_buf{nullptr};
+};
+
+void copy_to_path_buf(std::array<char, 512>& dst, std::string_view src)
+{
+    const std::string tmp(src);
+    std::snprintf(dst.data(), dst.size(), "%s", tmp.c_str());
+}
+
+bool ends_with_icase(std::string_view sv, std::string_view suffix)
+{
+    if (sv.size() < suffix.size())
+    {
+        return false;
+    }
+    const std::size_t offset = sv.size() - suffix.size();
+    for (std::size_t i = 0; i < suffix.size(); ++i)
+    {
+        char a = sv[offset + i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z')
+        {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z')
+        {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void glfw_drop_callback(GLFWwindow* window, int count, const char** paths)
+{
+    auto* ctx = static_cast<DropContext*>(glfwGetWindowUserPointer(window));
+    if (ctx == nullptr || ctx->model == nullptr || paths == nullptr || count <= 0)
+    {
+        return;
+    }
+
+    for (int i = 0; i < count; ++i)
+    {
+        if (paths[i] == nullptr)
+        {
+            continue;
+        }
+        const std::string clean = auralyze::studio::sanitize_path(paths[i]);
+        if (ends_with_icase(clean, ".wav") || ends_with_icase(clean, ".mp3") ||
+            ends_with_icase(clean, ".flac"))
+        {
+            copy_to_path_buf(*ctx->audio_path_buf, clean);
+            if (ctx->model->load_audio_file(clean))
+            {
+                ctx->model->set_audio_playing(true);
+            }
+        }
+        else if (ends_with_icase(clean, ".txt"))
+        {
+            copy_to_path_buf(*ctx->autoeq_path_buf, clean);
+            (void)ctx->model->load_autoeq_from_file(clean);
+        }
+    }
+}
 
 float freq_to_x(double freq_hz, float left, float width)
 {
@@ -46,6 +125,81 @@ double y_to_db(float y, float top, float height)
 {
     const double t = std::clamp(static_cast<double>(y - top) / static_cast<double>(height), 0.0, 1.0);
     return kMaxPlotDb - t * (kMaxPlotDb - kMinPlotDb);
+}
+
+float spectrum_db_to_y(float db, float top, float height)
+{
+    constexpr float kSpecMin = auralyze::studio::SpectrumAnalyzer::kMinDb;
+    constexpr float kSpecMax = auralyze::studio::SpectrumAnalyzer::kMaxDb;
+    const float norm = std::clamp((db - kSpecMin) / (kSpecMax - kSpecMin), 0.0f, 1.0f);
+    return top + (1.0f - norm) * height;
+}
+
+void draw_peak_meter_bar(const char* label, double dbfs, float bar_width)
+{
+    ImGui::Text("%s", label);
+    ImGui::SameLine();
+
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float bar_height = 14.0f;
+    const float y_offset = 2.0f;
+    const ImVec2 p0(pos.x, pos.y + y_offset);
+    const ImVec2 p1(pos.x + bar_width, pos.y + y_offset + bar_height);
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(p0, p1, IM_COL32(28, 32, 40, 255), 3.0f);
+
+    const double clamped = std::clamp(dbfs, -60.0, 0.0);
+    const float frac = static_cast<float>((clamped + 60.0) / 60.0);
+    if (frac > 0.0f)
+    {
+        ImU32 col = IM_COL32(55, 200, 115, 255); // Green
+        if (dbfs > -3.0)
+        {
+            col = IM_COL32(235, 70, 70, 255); // Red
+        }
+        else if (dbfs > -12.0)
+        {
+            col = IM_COL32(240, 185, 55, 255); // Amber
+        }
+        draw->AddRectFilled(p0, ImVec2(p0.x + bar_width * frac, p1.y), col, 3.0f);
+    }
+    draw->AddRect(p0, p1, IM_COL32(65, 72, 85, 255), 3.0f);
+
+    ImGui::Dummy(ImVec2(bar_width, bar_height + 2.0f));
+    ImGui::SameLine();
+    ImGui::Text("%6.1f dBFS", dbfs);
+}
+
+void draw_gr_meter_bar(const char* label, double gr_db, float bar_width)
+{
+    ImGui::Text("%s", label);
+    ImGui::SameLine();
+
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float bar_height = 14.0f;
+    const float y_offset = 2.0f;
+    const ImVec2 p0(pos.x, pos.y + y_offset);
+    const ImVec2 p1(pos.x + bar_width, pos.y + y_offset + bar_height);
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(p0, p1, IM_COL32(28, 32, 40, 255), 3.0f);
+
+    const double reduction = std::clamp(-gr_db, 0.0, 24.0);
+    const float frac = static_cast<float>(reduction / 24.0);
+    if (frac > 0.0f)
+    {
+        // Grows from right to left in red
+        draw->AddRectFilled(ImVec2(p1.x - bar_width * frac, p0.y),
+                            p1,
+                            IM_COL32(235, 70, 75, 255),
+                            3.0f);
+    }
+    draw->AddRect(p0, p1, IM_COL32(65, 72, 85, 255), 3.0f);
+
+    ImGui::Dummy(ImVec2(bar_width, bar_height + 2.0f));
+    ImGui::SameLine();
+    ImGui::Text("%5.2f dB", gr_db);
 }
 
 int filter_type_to_index(auralyze::FilterType type)
@@ -136,7 +290,7 @@ int main()
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
 #endif
 
-    GLFWwindow* window = glfwCreateWindow(1280, 820, "Auralyze Studio v2.0", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1280, 840, "Auralyze Studio v2.0", nullptr, nullptr);
     if (window == nullptr)
     {
         std::fprintf(stderr, "Failed to create GLFW window\n");
@@ -160,6 +314,7 @@ int main()
 
     std::array<double, kCurvePoints> curve_freqs{};
     std::array<double, kCurvePoints> curve_dbs{};
+    std::array<float, kCurvePoints> spec_dbs{};
     for (std::size_t i = 0; i < kCurvePoints; ++i)
     {
         const double t = static_cast<double>(i) / static_cast<double>(kCurvePoints - 1);
@@ -180,9 +335,15 @@ int main()
                   "Filter 4: ON PK Fc 5800 Hz Gain -4.0 dB Q 3.20\n"
                   "Filter 5: ON HSC Fc 10000 Hz Gain 1.5 dB Q 0.71\n");
 
+    DropContext drop_ctx{&model, &audio_path_buf, &autoeq_path_buf};
+    glfwSetWindowUserPointer(window, &drop_ctx);
+    glfwSetDropCallback(window, glfw_drop_callback);
+
     while (!glfwWindowShouldClose(window))
     {
         glfwPollEvents();
+
+        model.spectrum_analyzer().update_spectrum(model.sample_rate());
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -198,12 +359,29 @@ int main()
 
         // 0. Persistent Live Audio Bar
         {
-            ImGui::BeginChild("LiveAudioBar", ImVec2(0.0f, 44.0f), true);
+            ImGui::BeginChild("LiveAudioBar", ImVec2(0.0f, 46.0f), true);
 
-            ImGui::SetNextItemWidth(360.0f);
+            ImGui::SetNextItemWidth(320.0f);
             ImGui::InputTextWithHint(
-                "##AudioFilePath", "Audio file (.wav, .mp3, .flac)...", audio_path_buf.data(),
+                "##AudioFilePath",
+                "Audio file (.wav, .mp3, .flac) or drag & drop...",
+                audio_path_buf.data(),
                 audio_path_buf.size());
+            ImGui::SameLine();
+
+            if (ImGui::Button("Browse...##AudioBrowse"))
+            {
+                const std::string picked =
+                    auralyze::studio::open_file_dialog("Select Audio File", kAudioFileFilter);
+                if (!picked.empty())
+                {
+                    copy_to_path_buf(audio_path_buf, picked);
+                    if (model.load_audio_file(picked))
+                    {
+                        model.set_audio_playing(true);
+                    }
+                }
+            }
             ImGui::SameLine();
 
             if (ImGui::Button("Load"))
@@ -231,9 +409,9 @@ int main()
             ImGui::EndChild();
         }
 
-        // 1. Top Control & Telemetry Bar
+        // 1. Top Control & Telemetry Strip
         {
-            ImGui::BeginChild("TopBar", ImVec2(0.0f, 76.0f), true);
+            ImGui::BeginChild("TopBar", ImVec2(0.0f, 84.0f), true);
 
             bool master_bypass = model.master_bypass();
             if (ImGui::Checkbox("Master Bypass", &master_bypass))
@@ -249,7 +427,7 @@ int main()
             }
             ImGui::SameLine();
 
-            ImGui::SetNextItemWidth(130.0f);
+            ImGui::SetNextItemWidth(120.0f);
             int cf_mode = model.crossfeed_mode();
             const char* cf_items[] = {"Off", "Subtle", "Medium", "Strong"};
             if (ImGui::Combo("Crossfeed", &cf_mode, cf_items, 4))
@@ -260,29 +438,30 @@ int main()
 
             float ceiling = static_cast<float>(model.limiter_ceiling_db());
             float release = static_cast<float>(model.limiter_release_ms());
-            ImGui::SetNextItemWidth(140.0f);
+            ImGui::SetNextItemWidth(130.0f);
             if (ImGui::SliderFloat("Ceiling (dB)", &ceiling, -24.0f, 0.0f, "%.1f"))
             {
                 model.set_limiter_params(static_cast<double>(ceiling), static_cast<double>(release));
             }
             ImGui::SameLine();
 
-            ImGui::SetNextItemWidth(140.0f);
+            ImGui::SetNextItemWidth(130.0f);
             if (ImGui::SliderFloat("Release (ms)", &release, 5.0f, 500.0f, "%.0f"))
             {
                 model.set_limiter_params(static_cast<double>(ceiling), static_cast<double>(release));
             }
 
             const auralyze::EngineTelemetry tel = model.latest_telemetry();
-            ImGui::Text(
-                "In Peak: %6.1f dBFS   |   Out Peak: %6.1f dBFS   |   Limiter GR: %5.2f dB   "
-                "|   Dry/Wet RMS: %6.1f / %6.1f dBFS   |   A/B Match: %+5.2f dB",
-                tel.input_peak_dbfs,
-                tel.output_peak_dbfs,
-                tel.limiter_gr_db,
-                tel.dry_rms_dbfs,
-                tel.wet_rms_dbfs,
-                tel.ab_match_gain_db);
+            draw_peak_meter_bar("In:", tel.input_peak_dbfs, 110.0f);
+            ImGui::SameLine(0.0f, 16.0f);
+            draw_peak_meter_bar("Out:", tel.output_peak_dbfs, 110.0f);
+            ImGui::SameLine(0.0f, 16.0f);
+            draw_gr_meter_bar("GR:", tel.limiter_gr_db, 95.0f);
+            ImGui::SameLine(0.0f, 16.0f);
+            ImGui::Text("RMS: %6.1f / %6.1f dBFS  |  A/B Match: %+5.2f dB",
+                        tel.dry_rms_dbfs,
+                        tel.wet_rms_dbfs,
+                        tel.ab_match_gain_db);
 
             ImGui::EndChild();
         }
@@ -293,7 +472,7 @@ int main()
             if (ImGui::BeginTabItem("Studio EQ & Spatial"))
             {
                 const float avail_w = ImGui::GetContentRegionAvail().x;
-                const float right_panel_w = 360.0f;
+                const float right_panel_w = 370.0f;
                 const float canvas_panel_w = std::max(300.0f, avail_w - right_panel_w - 8.0f);
 
                 {
@@ -326,6 +505,14 @@ int main()
                             {
                                 selected_band = hit;
                                 dragging_band = hit;
+                                const auto& cfg =
+                                    model.personal_band(static_cast<std::size_t>(hit));
+                                model.set_personal_band(static_cast<std::size_t>(hit),
+                                                        true,
+                                                        cfg.params.type,
+                                                        cfg.params.freq_hz,
+                                                        cfg.params.q,
+                                                        cfg.params.gain_db);
                             }
                         }
                         else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right))
@@ -421,6 +608,31 @@ int main()
                                       label);
                     }
 
+                    // Real-time FFT spectrum analyzer behind EQ curve (-90 dBFS .. 0 dBFS)
+                    std::array<ImVec2, kCurvePoints> spec_pts{};
+                    const float plot_bottom = plot_y + plot_h;
+                    for (std::size_t i = 0; i < kCurvePoints; ++i)
+                    {
+                        spec_dbs[i] = model.spectrum_analyzer().sample_db_at_freq(
+                            curve_freqs[i], model.sample_rate());
+                        spec_pts[i] = ImVec2(freq_to_x(curve_freqs[i], plot_x, plot_w),
+                                             spectrum_db_to_y(spec_dbs[i], plot_y, plot_h));
+                    }
+                    for (std::size_t i = 0; i + 1 < kCurvePoints; ++i)
+                    {
+                        draw->AddQuadFilled(spec_pts[i],
+                                            spec_pts[i + 1],
+                                            ImVec2(spec_pts[i + 1].x, plot_bottom),
+                                            ImVec2(spec_pts[i].x, plot_bottom),
+                                            IM_COL32(45, 165, 215, 48));
+                    }
+                    draw->AddPolyline(spec_pts.data(),
+                                      static_cast<int>(kCurvePoints),
+                                      IM_COL32(75, 200, 240, 175),
+                                      ImDrawFlags_None,
+                                      1.5f);
+
+                    // Combined EQ curve
                     model.sample_combined_eq_curve(curve_freqs, curve_dbs);
                     std::array<ImVec2, kCurvePoints> poly_pts{};
                     for (std::size_t i = 0; i < kCurvePoints; ++i)
@@ -430,10 +642,11 @@ int main()
                     }
                     draw->AddPolyline(poly_pts.data(),
                                       static_cast<int>(kCurvePoints),
-                                      IM_COL32(60, 210, 240, 255),
+                                      IM_COL32(60, 230, 255, 255),
                                       ImDrawFlags_None,
                                       2.5f);
 
+                    // 8 draggable band nodes
                     for (std::size_t i = 0; i < auralyze::studio::kPersonalBands; ++i)
                     {
                         const auto& cfg = model.personal_band(i);
@@ -530,7 +743,23 @@ int main()
                     ImGui::Separator();
                     ImGui::Text("AutoEQ Preset Loader");
 
-                    ImGui::InputText("File Path", autoeq_path_buf.data(), autoeq_path_buf.size());
+                    ImGui::SetNextItemWidth(200.0f);
+                    ImGui::InputTextWithHint("##AutoEqPath",
+                                             "AutoEQ .txt path...",
+                                             autoeq_path_buf.data(),
+                                             autoeq_path_buf.size());
+                    ImGui::SameLine();
+                    if (ImGui::Button("Browse...##AutoEqBrowse"))
+                    {
+                        const std::string picked =
+                            auralyze::studio::open_file_dialog("Select AutoEQ Preset", kAutoEqFileFilter);
+                        if (!picked.empty())
+                        {
+                            copy_to_path_buf(autoeq_path_buf, picked);
+                            (void)model.load_autoeq_from_file(picked);
+                        }
+                    }
+
                     if (ImGui::Button("Load AutoEQ File"))
                     {
                         (void)model.load_autoeq_from_file(autoeq_path_buf.data());
@@ -558,7 +787,6 @@ int main()
                 const float avail_w = ImGui::GetContentRegionAvail().x;
                 const float half_w = std::max(280.0f, (avail_w - 8.0f) * 0.5f);
 
-                // Left Half: 10-Step Personal Sound Wizard
                 {
                     ImGui::BeginChild("WizardPanel", ImVec2(half_w, 0.0f), true);
 
@@ -580,7 +808,8 @@ int main()
                                   "Step %zu / %zu",
                                   std::min(cal.step_index() + 1, cal.total_steps()),
                                   cal.total_steps());
-                    ImGui::ProgressBar(progress, ImVec2(-1.0f, 0.0f), cal.is_complete() ? "Complete" : prog_label);
+                    ImGui::ProgressBar(
+                        progress, ImVec2(-1.0f, 0.0f), cal.is_complete() ? "Complete" : prog_label);
                     ImGui::Spacing();
 
                     const std::string title(cal.step_title());
@@ -661,7 +890,6 @@ int main()
 
                 ImGui::SameLine();
 
-                // Right Half: 8-Trial Blind Loudness-Matched A/B Test
                 {
                     ImGui::BeginChild("BlindAbPanel", ImVec2(half_w, 0.0f), true);
 

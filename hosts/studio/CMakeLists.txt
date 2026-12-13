@@ -84,6 +84,8 @@ endif()
 add_library(auralyze_studio_model STATIC
     studio_model.cpp
     audio_player.cpp
+    file_dialog.cpp
+    spectrum_analyzer.cpp
 )
 
 target_include_directories(auralyze_studio_model
@@ -96,6 +98,7 @@ target_link_libraries(auralyze_studio_model
         auralyze::core
     PRIVATE
         auralyze_miniaudio
+        $<$<BOOL:${WIN32}>:comdlg32>
 )
 
 target_compile_features(auralyze_studio_model

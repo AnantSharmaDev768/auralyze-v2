@@ -1,6 +1,7 @@
 #pragma once
 
 #include "auralyze/engine.hpp"
+#include "spectrum_analyzer.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -13,7 +14,8 @@ namespace auralyze::studio
 class AudioPlayer
 {
 public:
-    explicit AudioPlayer(AuralyzeEngine* engine) noexcept;
+    explicit AudioPlayer(AuralyzeEngine* engine,
+                         SpectrumAnalyzer* spectrum = nullptr) noexcept;
     ~AudioPlayer() noexcept;
 
     AudioPlayer(const AudioPlayer&) = delete;

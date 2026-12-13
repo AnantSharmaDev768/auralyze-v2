@@ -1,4 +1,5 @@
 #include "studio_model.hpp"
+#include "file_dialog.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -53,6 +54,8 @@ void StudioModel::init(double sample_rate, std::size_t num_channels) noexcept
     {
         return;
     }
+
+    spectrum_analyzer_.reset();
 
     engine_->prepare(sample_rate_, num_channels_, 1.5);
     engine_->apply_master_bypass_immediate(master_bypass_);
@@ -118,7 +121,7 @@ void StudioModel::start_live_audio() noexcept
 
     if (!audio_player_)
     {
-        audio_player_.reset(new (std::nothrow) AudioPlayer(engine_.get()));
+        audio_player_.reset(new (std::nothrow) AudioPlayer(engine_.get(), &spectrum_analyzer_));
     }
     if (audio_player_ && audio_player_->start())
     {
@@ -207,6 +210,15 @@ void StudioModel::audio_thread_loop() noexcept
         {
             const AudioBufferView<float> view(ptrs.data(), num_channels_, kBlockFrames);
             engine_->process(view);
+            if (tone_on)
+            {
+                for (std::size_t n = 0; n < kBlockFrames; ++n)
+                {
+                    const float l = buffers[0][n];
+                    const float r = (num_channels_ > 1) ? buffers[1][n] : l;
+                    spectrum_analyzer_.push_sample(0.5f * (l + r));
+                }
+            }
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
@@ -348,8 +360,13 @@ bool StudioModel::load_autoeq_from_file(std::string_view file_path) noexcept
 {
     try
     {
-        const std::string path_str(file_path);
-        std::ifstream ifs(path_str, std::ios::binary);
+        const std::string clean_path = sanitize_path(file_path);
+        if (clean_path.empty())
+        {
+            autoeq_status_ = "Failed to open AutoEQ file";
+            return false;
+        }
+        std::ifstream ifs(clean_path, std::ios::binary);
         if (!ifs.is_open())
         {
             autoeq_status_ = "Failed to open AutoEQ file";
@@ -429,7 +446,15 @@ bool StudioModel::load_audio_file(std::string_view path) noexcept
     {
         return false;
     }
-    return audio_player_->load_audio_file(path);
+    try
+    {
+        const std::string clean_path = sanitize_path(path);
+        return audio_player_->load_audio_file(clean_path);
+    }
+    catch (...)
+    {
+        return false;
+    }
 }
 
 void StudioModel::set_audio_playing(bool playing) noexcept
