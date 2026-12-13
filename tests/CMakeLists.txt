@@ -36,3 +36,9 @@ if(TARGET auralyze_cli)
     )
 endif()
 
+if(TARGET auralyze_clap_impl)
+    target_sources(auralyze_tests PRIVATE test_clap_host.cpp)
+    target_link_libraries(auralyze_tests PRIVATE auralyze_clap_impl)
+endif()
+
+

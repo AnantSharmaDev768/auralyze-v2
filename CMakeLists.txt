@@ -11,11 +11,16 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(AURALYZE_BUILD_TESTS "Build Auralyze unit tests" ON)
 option(AURALYZE_BUILD_CLI "Build Auralyze CLI host" ON)
+option(AURALYZE_BUILD_PLUGIN_HOST "Build Auralyze CLAP/VST3/Standalone plugin host" ON)
 
 add_subdirectory(core)
 
 if(AURALYZE_BUILD_CLI)
     add_subdirectory(hosts/cli)
+endif()
+
+if(AURALYZE_BUILD_PLUGIN_HOST)
+    add_subdirectory(hosts/clap)
 endif()
 
 if(AURALYZE_BUILD_TESTS)
