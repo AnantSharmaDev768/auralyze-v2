@@ -41,4 +41,10 @@ if(TARGET auralyze_clap_impl)
     target_link_libraries(auralyze_tests PRIVATE auralyze_clap_impl)
 endif()
 
+if(TARGET auralyze_studio_model)
+    target_sources(auralyze_tests PRIVATE test_studio_model.cpp)
+    target_link_libraries(auralyze_tests PRIVATE auralyze_studio_model)
+endif()
+
+
 

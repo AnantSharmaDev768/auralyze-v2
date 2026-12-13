@@ -1,0 +1,402 @@
+#include "studio_model.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <limits>
+#include <new>
+#include <numbers>
+#include <sstream>
+
+namespace auralyze::studio
+{
+
+namespace
+{
+
+constexpr std::array<double, kPersonalBands> kDefaultBandFreqs{
+    60.0, 150.0, 400.0, 1000.0, 2400.0, 5000.0, 9000.0, 14000.0};
+
+} // namespace
+
+StudioModel::StudioModel() noexcept
+{
+    for (std::size_t i = 0; i < kPersonalBands; ++i)
+    {
+        personal_bands_[i].enabled = false;
+        personal_bands_[i].params.type = FilterType::Bell;
+        personal_bands_[i].params.freq_hz = kDefaultBandFreqs[i];
+        personal_bands_[i].params.q = 0.7071067811865476;
+        personal_bands_[i].params.gain_db = 0.0;
+    }
+}
+
+StudioModel::~StudioModel() noexcept
+{
+    shutdown();
+}
+
+void StudioModel::init(double sample_rate, std::size_t num_channels) noexcept
+{
+    shutdown();
+
+    sample_rate_ = (std::isfinite(sample_rate) && sample_rate > 0.0) ? sample_rate : 48000.0;
+    num_channels_ = std::clamp<std::size_t>(num_channels, 1, kMaxEngineChannels);
+
+    if (!engine_)
+    {
+        engine_.reset(new (std::nothrow) AuralyzeEngine());
+    }
+    if (!engine_)
+    {
+        return;
+    }
+
+    engine_->prepare(sample_rate_, num_channels_, 1.5);
+    engine_->apply_master_bypass_immediate(master_bypass_);
+    engine_->apply_loudness_match_bypass_immediate(loudness_match_bypass_);
+    engine_->limiter().apply_params_immediate({ceiling_db_, release_ms_});
+    engine_->personal_eq().apply_preamp_db_immediate(personal_preamp_db_);
+
+    for (std::size_t i = 0; i < kPersonalBands; ++i)
+    {
+        engine_->personal_eq().apply_band_immediate(i, personal_bands_[i]);
+    }
+
+    if (autoeq_preset_.band_count > 0 || autoeq_preset_.preamp_db != 0.0)
+    {
+        (void)apply_autoeq_preset(engine_->headphone_eq(), autoeq_preset_, true);
+    }
+
+    switch (crossfeed_mode_)
+    {
+    case 1:
+        engine_->crossfeed().apply_bypass_immediate(false);
+        engine_->crossfeed().apply_params_immediate(
+            CrossfeedParams::from_preset(CrossfeedPreset::Subtle));
+        break;
+    case 2:
+        engine_->crossfeed().apply_bypass_immediate(false);
+        engine_->crossfeed().apply_params_immediate(
+            CrossfeedParams::from_preset(CrossfeedPreset::Medium));
+        break;
+    case 3:
+        engine_->crossfeed().apply_bypass_immediate(false);
+        engine_->crossfeed().apply_params_immediate(
+            CrossfeedParams::from_preset(CrossfeedPreset::Strong));
+        break;
+    case 0:
+    default:
+        engine_->crossfeed().apply_bypass_immediate(true);
+        break;
+    }
+
+    stop_requested_.store(false, std::memory_order_release);
+    try
+    {
+        audio_thread_ = std::thread([this]() { audio_thread_loop(); });
+    }
+    catch (...)
+    {
+        // Headless fallback if thread creation fails
+    }
+}
+
+void StudioModel::shutdown() noexcept
+{
+    stop_requested_.store(true, std::memory_order_release);
+    if (audio_thread_.joinable())
+    {
+        audio_thread_.join();
+    }
+}
+
+void StudioModel::audio_thread_loop() noexcept
+{
+    constexpr std::size_t kBlockFrames = 128;
+    std::array<std::array<float, kBlockFrames>, kMaxEngineChannels> buffers{};
+    std::array<float*, kMaxEngineChannels> ptrs{};
+    for (std::size_t ch = 0; ch < kMaxEngineChannels; ++ch)
+    {
+        ptrs[ch] = buffers[ch].data();
+    }
+
+    std::size_t phase_sample = 0;
+    while (!stop_requested_.load(std::memory_order_acquire))
+    {
+        const bool tone_on = preview_tone_enabled_.load(std::memory_order_relaxed);
+        if (tone_on)
+        {
+            for (std::size_t n = 0; n < kBlockFrames; ++n)
+            {
+                const double t = static_cast<double>(phase_sample + n) / sample_rate_;
+                const float l = static_cast<float>(
+                    0.25 * std::sin(2.0 * std::numbers::pi * 220.0 * t) +
+                    0.15 * std::sin(2.0 * std::numbers::pi * 1000.0 * t));
+                const float r = static_cast<float>(
+                    0.25 * std::sin(2.0 * std::numbers::pi * 220.0 * t) +
+                    0.15 * std::cos(2.0 * std::numbers::pi * 1500.0 * t));
+                buffers[0][n] = l;
+                if (num_channels_ > 1)
+                {
+                    buffers[1][n] = r;
+                }
+                for (std::size_t ch = 2; ch < num_channels_; ++ch)
+                {
+                    buffers[ch][n] = 0.0f;
+                }
+            }
+            phase_sample += kBlockFrames;
+        }
+        else
+        {
+            for (std::size_t ch = 0; ch < num_channels_; ++ch)
+            {
+                buffers[ch].fill(0.0f);
+            }
+        }
+
+        if (engine_)
+        {
+            const AudioBufferView<float> view(ptrs.data(), num_channels_, kBlockFrames);
+            engine_->process(view);
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+}
+
+void StudioModel::set_master_bypass(bool bypassed) noexcept
+{
+    master_bypass_ = bypassed;
+    if (engine_)
+    {
+        (void)engine_->set_master_bypass(bypassed);
+    }
+}
+
+void StudioModel::set_loudness_match_bypass(bool enabled) noexcept
+{
+    loudness_match_bypass_ = enabled;
+    if (engine_)
+    {
+        (void)engine_->set_loudness_match_bypass(enabled);
+    }
+}
+
+void StudioModel::set_crossfeed_mode(int mode) noexcept
+{
+    crossfeed_mode_ = std::clamp(mode, 0, 3);
+    if (!engine_)
+    {
+        return;
+    }
+
+    switch (crossfeed_mode_)
+    {
+    case 1:
+        (void)engine_->crossfeed().set_bypass(false);
+        (void)engine_->crossfeed().set_preset(CrossfeedPreset::Subtle);
+        break;
+    case 2:
+        (void)engine_->crossfeed().set_bypass(false);
+        (void)engine_->crossfeed().set_preset(CrossfeedPreset::Medium);
+        break;
+    case 3:
+        (void)engine_->crossfeed().set_bypass(false);
+        (void)engine_->crossfeed().set_preset(CrossfeedPreset::Strong);
+        break;
+    case 0:
+    default:
+        (void)engine_->crossfeed().set_bypass(true);
+        break;
+    }
+}
+
+void StudioModel::set_limiter_params(double ceiling_db, double release_ms) noexcept
+{
+    ceiling_db_ = std::isfinite(ceiling_db) ? std::clamp(ceiling_db, -24.0, 0.0) : -0.3;
+    release_ms_ = std::isfinite(release_ms) ? std::clamp(release_ms, 5.0, 1000.0) : 50.0;
+    if (engine_)
+    {
+        (void)engine_->limiter().set_params({ceiling_db_, release_ms_});
+    }
+}
+
+void StudioModel::set_personal_preamp_db(double preamp_db) noexcept
+{
+    personal_preamp_db_ = std::isfinite(preamp_db) ? std::clamp(preamp_db, -24.0, 24.0) : 0.0;
+    if (engine_)
+    {
+        (void)engine_->personal_eq().set_preamp_db(personal_preamp_db_);
+    }
+}
+
+void StudioModel::set_personal_band(std::size_t band_idx,
+                                    bool enabled,
+                                    FilterType type,
+                                    double freq_hz,
+                                    double q,
+                                    double gain_db) noexcept
+{
+    if (band_idx >= kPersonalBands)
+    {
+        return;
+    }
+
+    EqBandConfig cfg{};
+    cfg.enabled = enabled;
+    cfg.params.type = type;
+    cfg.params.freq_hz =
+        std::isfinite(freq_hz) ? std::clamp(freq_hz, 20.0, 20000.0) : kDefaultBandFreqs[band_idx];
+    cfg.params.q = std::isfinite(q) ? std::clamp(q, 0.05, 50.0) : 0.7071067811865476;
+    cfg.params.gain_db = std::isfinite(gain_db) ? std::clamp(gain_db, -24.0, 24.0) : 0.0;
+
+    personal_bands_[band_idx] = cfg;
+    if (engine_)
+    {
+        (void)engine_->personal_eq().set_band(band_idx, cfg);
+    }
+}
+
+bool StudioModel::load_autoeq_from_text(std::string_view autoeq_text) noexcept
+{
+    const AutoEqParseResult res = parse_autoeq_text(autoeq_text);
+    if (!res.ok)
+    {
+        try
+        {
+            autoeq_status_ = "Invalid or empty AutoEQ text";
+        }
+        catch (...)
+        {
+        }
+        return false;
+    }
+
+    autoeq_preset_ = res.preset;
+    bool applied = true;
+    if (engine_)
+    {
+        applied = apply_autoeq_preset(engine_->headphone_eq(), autoeq_preset_, false);
+    }
+
+    try
+    {
+        char buf[128]{};
+        std::snprintf(buf,
+                      sizeof(buf),
+                      "Loaded %zu bands (Preamp %+.1f dB)",
+                      autoeq_preset_.band_count,
+                      autoeq_preset_.preamp_db);
+        autoeq_status_ = buf;
+    }
+    catch (...)
+    {
+    }
+    return applied;
+}
+
+bool StudioModel::load_autoeq_from_file(std::string_view file_path) noexcept
+{
+    try
+    {
+        const std::string path_str(file_path);
+        std::ifstream ifs(path_str, std::ios::binary);
+        if (!ifs.is_open())
+        {
+            autoeq_status_ = "Failed to open AutoEQ file";
+            return false;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return load_autoeq_from_text(oss.str());
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+void StudioModel::sample_combined_eq_curve(std::span<const double> freqs_hz,
+                                           std::span<double> out_db) const noexcept
+{
+    const std::size_t count = std::min(freqs_hz.size(), out_db.size());
+    const std::span<const EqBandConfig> hp_bands(
+        autoeq_preset_.bands.data(), autoeq_preset_.band_count);
+    const std::span<const EqBandConfig> pers_bands(
+        personal_bands_.data(), personal_bands_.size());
+
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const double f = freqs_hz[i];
+        const double hp_db = ParametricEq::evaluate_magnitude_db(
+            sample_rate_, autoeq_preset_.preamp_db, hp_bands, f);
+        const double pers_db = ParametricEq::evaluate_magnitude_db(
+            sample_rate_, personal_preamp_db_, pers_bands, f);
+        out_db[i] = hp_db + pers_db;
+    }
+}
+
+int StudioModel::find_nearest_band_node(double freq_hz,
+                                        double gain_db,
+                                        double max_freq_ratio,
+                                        double max_gain_db) const noexcept
+{
+    if (!std::isfinite(freq_hz) || freq_hz <= 0.0 || !std::isfinite(gain_db) ||
+        max_freq_ratio <= 1.0 || max_gain_db <= 0.0)
+    {
+        return -1;
+    }
+
+    const double log_max_ratio = std::log(max_freq_ratio);
+    int best_idx = -1;
+    double best_dist_sq = std::numeric_limits<double>::max();
+
+    for (std::size_t i = 0; i < kPersonalBands; ++i)
+    {
+        const double band_f = personal_bands_[i].params.freq_hz;
+        const double band_g = personal_bands_[i].params.gain_db;
+        const double ratio = (freq_hz >= band_f) ? (freq_hz / band_f) : (band_f / freq_hz);
+        const double dg = std::abs(gain_db - band_g);
+
+        if (ratio <= max_freq_ratio && dg <= max_gain_db)
+        {
+            const double norm_f = std::log(ratio) / log_max_ratio;
+            const double norm_g = dg / max_gain_db;
+            const double dist_sq = norm_f * norm_f + norm_g * norm_g;
+            if (dist_sq < best_dist_sq)
+            {
+                best_dist_sq = dist_sq;
+                best_idx = static_cast<int>(i);
+            }
+        }
+    }
+
+    return best_idx;
+}
+
+void StudioModel::set_preview_tone(bool enabled) noexcept
+{
+    preview_tone_enabled_.store(enabled, std::memory_order_relaxed);
+}
+
+bool StudioModel::preview_tone_enabled() const noexcept
+{
+    return preview_tone_enabled_.load(std::memory_order_relaxed);
+}
+
+EngineTelemetry StudioModel::latest_telemetry() const noexcept
+{
+    return engine_ ? engine_->telemetry() : EngineTelemetry{};
+}
+
+const EqBandConfig& StudioModel::personal_band(std::size_t band_idx) const noexcept
+{
+    const std::size_t safe_idx = (band_idx < kPersonalBands) ? band_idx : 0;
+    return personal_bands_[safe_idx];
+}
+
+} // namespace auralyze::studio

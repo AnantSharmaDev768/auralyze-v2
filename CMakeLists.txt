@@ -12,6 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(AURALYZE_BUILD_TESTS "Build Auralyze unit tests" ON)
 option(AURALYZE_BUILD_CLI "Build Auralyze CLI host" ON)
 option(AURALYZE_BUILD_PLUGIN_HOST "Build Auralyze CLAP/VST3/Standalone plugin host" ON)
+option(AURALYZE_BUILD_STUDIO "Build Auralyze Dear ImGui desktop studio" ON)
 
 add_subdirectory(core)
 
@@ -21,6 +22,10 @@ endif()
 
 if(AURALYZE_BUILD_PLUGIN_HOST)
     add_subdirectory(hosts/clap)
+endif()
+
+if(AURALYZE_BUILD_STUDIO)
+    add_subdirectory(hosts/studio)
 endif()
 
 if(AURALYZE_BUILD_TESTS)
