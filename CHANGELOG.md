@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to Auralyze v2 are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2.0.1] - 2026-12-13
+
+### Added
+- Live system-wide 2048-point FFT spectrum streaming from `auralyze_bridge.exe` into `auralyze_studio.exe` over an 8192-sample lock-free shared-memory SPSC audio ring buffer (`Local\AuralyzeV2ControlV2`) with graceful overrun clamping on UI stalls.
+- Unit test `IpcBridgeTest.AudioRingStreamsMonoSamplesAcrossWrapAround` validating bit-exact wrap-around across 12,000 samples (59/59 CTest targets passing).
+- Live Studio preview screenshot ([`docs/studio_live.png`](docs/studio_live.png)) and portable release archive `auralyze-v2.0.1-win64.zip`.
+- MIT [`LICENSE`](LICENSE) and project [`CHANGELOG.md`](CHANGELOG.md).
+
+### Changed
+- Bumped shared-memory IPC layout to `kIpcVersion = 2u` (`Local\AuralyzeV2ControlV2`) while keeping `core/` (`auralyze_core` and `auralyze_c`) 100% untouched.
+
+## [2.0.0] - 2026-12-13
+
+### Added
+- **Zero-Dependency C++20 DSP Core (`auralyze_core`)**:
+  - 64-bit IEEE-754 Cytomic TPT State-Variable Filter (`TptSvf`) supporting Bell, Low/High Shelf, Low/High Pass, Notch, BandPass, and AllPass topologies (`< 0.01 dB` vs analytical RBJ).
+  - 32-band stereo `ParametricEq` with lock-free SPSC updates, exponential parameter smoothing, zero-trig steady state, and click-free bypass crossfade.
+  - Zero-alloc, locale-independent EqualizerAPO / AutoEQ profile parser (`parse_autoeq_text`) handling UTF-8 BOM, CRLF, comments, and `Preamp`.
+  - Clean-room 64-bit TPT Bauer spatial `Crossfeed` (`Subtle`, `Medium`, `Strong`, bit-exact mono transparency).
+  - Zero-overshoot `LookaheadLimiter` with monotonic min-deque envelope and latency-aligned delay line.
+  - Unified `AuralyzeEngine` with latency-aligned dry/wet RMS loudness-matched A/B, 10-step `PreferenceCalibrator`, and exact binomial `BlindAbSession`.
+- **Pure-C11 Shared ABI OEM SDK (`auralyze_c.dll`)**: 74 KB zero-OS-dependency shared library with pure-C11 test (`CApiPureC11Test`) and [`docs/SDK_INTEGRATION.md`](docs/SDK_INTEGRATION.md).
+- **Audio Plugins & CLI (`hosts/clap`, `hosts/cli`)**: Native `CLAP`, wrapped `VST3`, and WASAPI standalone plugin (`Auralyze DSP`) via `clap-wrapper`, plus offline WAV processor and DSP benchmark runner (`auralyze_cli.exe`).
+- **Auralyze Studio (`hosts/studio/auralyze_studio.exe`)**: Interactive Dear ImGui desktop studio with draggable 8-band EQ canvas, native Win32 file dialogs (`comdlg32`), drag-and-drop (`.wav`/`.mp3`/`.flac`/`.txt`), 2048-point lock-free FFT spectrum analyzer, peak/GR/RMS meters, Personal Sound Wizard, and 8-trial Blind A/B testing.
+- **System-Wide WASAPI Bridge (`hosts/bridge/auralyze_bridge.exe`)**: Full-duplex WASAPI audio bridge powered by `auralyze_c.dll` with lock-free seqlock IPC and one-click `Launch_Auralyze_SystemWide.bat` launcher.
