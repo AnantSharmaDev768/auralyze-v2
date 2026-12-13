@@ -1,5 +1,7 @@
 # Auralyze v2.0
 
+![Auralyze Studio v2.0 Live](docs/studio_live.png)
+
 High-precision, real-time audio calibration and spatial DSP engine written in strict, zero-dependency C++20 with a stable pure-C11 shared ABI (`auralyze_c.dll`), native audio plugins (`CLAP`, `VST3`, standalone WASAPI), an offline CLI processor/benchmark suite, a system-wide Windows WASAPI audio bridge, and an interactive Dear ImGui Studio.
 
 ## Architecture
@@ -14,7 +16,7 @@ auralyze-v2/
 │   ├── clap/              # CLAP, VST3, and WASAPI standalone host (clap-wrapper)
 │   ├── bridge/            # System-wide WASAPI duplex audio bridge & lock-free seqlock IPC
 │   └── studio/            # Interactive Desktop Studio (Dear ImGui + GLFW + miniaudio WASAPI)
-├── tests/                 # GoogleTest math/concurrency/IPC suite (58/58 tests) + pure-C11 ABI test
+├── tests/                 # GoogleTest math/concurrency/IPC suite (59/59 tests) + pure-C11 ABI test
 └── docs/                  # OEM/B2B SDK integration guide
 ```
 
@@ -23,9 +25,9 @@ auralyze-v2/
 - **Hard Real-Time Safety**: Audio `process()` paths execute with zero heap allocations, zero locks/mutexes, zero exceptions, zero I/O, and hardware FTZ/DAZ denormal protection (`ScopedDenormalGuard`).
 - **Compiler Hygiene**: Compiled with `/W4 /WX` (MSVC) and `-Wall -Wextra -Wpedantic -Werror` (Clang/GCC).
 
-## Verified DSP Pipeline & Test Coverage (58 / 58 Passing)
+## Verified DSP Pipeline & Test Coverage (59 / 59 Passing)
 
-All **58 / 58** CTest targets (`auralyze_tests`, `CliBenchSmokeTest`, `CApiPureC11Test`, and `BridgeSelfTest`) pass on Windows MSVC Release:
+All **59 / 59** CTest targets (`auralyze_tests`, `CliBenchSmokeTest`, `CApiPureC11Test`, and `BridgeSelfTest`) pass on Windows MSVC Release:
 
 1. **Cytomic 64-bit TPT State-Variable Filter (`TptSvf`)** — Topology-preserving linear trapezoidal integration in IEEE-754 double precision supporting Bell, Low/High Shelf, Low/High Pass, Notch, BandPass, and AllPass topologies, verified within `< 0.01 dB` of analytical RBJ transfer functions.
 2. **32-Band Stereo Parametric EQ (`ParametricEq`)** — Lock-free SPSC parameter updates, exponential frequency/Q/gain smoothing, zero-trig steady state, and click-free bypass crossfade (Headphone AutoEQ stage + Personal EQ stage).
@@ -39,13 +41,13 @@ All **58 / 58** CTest targets (`auralyze_tests`, `CliBenchSmokeTest`, `CApiPureC
 ### Auralyze Studio (`hosts/studio/auralyze_studio.exe`)
 - **Interactive 8-Band Parametric EQ Canvas**: Drag nodes directly on the log-frequency plot (left-drag frequency/gain, right-click enable/disable, scroll wheel Q-factor) alongside an AutoEQ `.txt` loader and editor.
 - **Native Win32 File Dialogs & Drag-and-Drop**: Pick `.wav` / `.mp3` / `.flac` audio tracks or AutoEQ `.txt` profiles via native Windows Open File dialogs (`comdlg32`) or drag-and-drop directly onto the Studio window.
-- **2048-Point Lock-Free FFT Spectrum Analyzer**: Audio-thread samples stream through a lock-free `SpscQueue` to a Hann-windowed 2048-point FFT overlaid behind the EQ curve, paired with peak input/output meters, limiter gain-reduction meters, and dry/wet RMS readouts.
+- **2048-Point Lock-Free FFT Spectrum Analyzer**: Audio-thread samples stream through a lock-free `SpscQueue` (or directly from the live WASAPI bridge in `v2.0.1`) to a Hann-windowed 2048-point FFT overlaid behind the EQ curve, paired with peak input/output meters, limiter gain-reduction meters, and dry/wet RMS readouts.
 - **10-Step Personal Sound Wizard**: Guided A/B preference calibration across sub-bass, warmth, presence, air, crossfeed, and loudness compensation, applying the personalized profile while preserving the loaded headphone AutoEQ stage.
 - **8-Trial Blind Loudness-Matched A/B Test**: Randomized X/Y blind comparison with loudness matching enabled and exact one-sided binomial `p`-value statistical evaluation.
-- **System-Wide Sync**: Toggle **System-Wide Sync** in the top strip to publish live EQ, AutoEQ, crossfeed, bypass, and limiter changes over lock-free shared memory (`Local\AuralyzeV2ControlV1`) and display live bridge telemetry (`[Bridge Live]`).
+- **System-Wide Sync & Live Bridge FFT (`v2.0.1`)**: Toggle **System-Wide Sync** in the top strip to publish live EQ, AutoEQ, crossfeed, bypass, and limiter changes over lock-free shared memory (`Local\AuralyzeV2ControlV2`), display live bridge telemetry (`[Bridge Live]`), and stream post-processed system audio into Studio's 2048-pt FFT spectrum analyzer.
 
 ### System-Wide WASAPI Bridge (`hosts/bridge/auralyze_bridge.exe`)
-- **Lock-Free Seqlock Shared-Memory IPC (`SharedControlChannel`)**: Transfers `ControlPayload` (Studio → Bridge) and `TelemetrySnapshot` (Bridge → Studio) across processes via Windows named shared memory (`Local\AuralyzeV2ControlV1`) using lock-free odd/even sequence counters (`std::atomic<uint64_t>`) without mutexes on the real-time audio callback thread.
+- **Lock-Free Seqlock & Audio Ring Shared-Memory IPC (`SharedControlChannel`)**: Transfers `ControlPayload` (Studio → Bridge) and `TelemetrySnapshot` (Bridge → Studio) via lock-free odd/even sequence counters (`std::atomic<uint64_t>`), plus live post-processed mono audio (`v2.0.1`) through an 8192-sample power-of-two SPSC ring buffer inside Windows named shared memory (`Local\AuralyzeV2ControlV2`) with zero locks or heap allocations on the real-time audio callback thread.
 - **Pure-C11 DSP Execution via `auralyze_c.dll`**: The WASAPI duplex audio callback reads capture frames, polls seqlock updates, invokes `auralyze_process_f32_interleaved(...)` inside `auralyze_c.dll`, and writes processed stereo frames directly to the output playback device.
 - **CLI Usage**:
   - `auralyze_bridge --list` — List available WASAPI capture (`--in`) and playback (`--out`) devices.
