@@ -457,7 +457,7 @@ const clap_plugin_descriptor_t s_descriptor = {
     "https://auralyze.io",
     "",
     "",
-    "2.0.0",
+    "2.1.0",
     "64-bit AutoEQ, Spatial Crossfeed, and Lookahead Peak Limiter",
     s_features};
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -20,18 +21,24 @@ namespace auralyze::ipc
 
 struct SharedMemoryBlock
 {
-    std::atomic<std::uint32_t> magic;
-    std::atomic<std::uint32_t> version;
+    std::uint32_t init_magic;
+    std::uint32_t ipc_version;
+    std::uint64_t layout_bytes;
+    std::atomic<std::uint32_t> init_state; // 0=uninit, 1=initializing, 2=ready
     std::atomic<std::uint32_t> control_initialized;
     std::atomic<std::uint32_t> telemetry_initialized;
+    std::uint8_t pad_header[36];
+
     TripleBuffer<ControlPayload> control_tb;
     TripleBuffer<TelemetrySnapshot> telemetry_tb;
-    std::atomic<std::uint64_t> audio_write_pos;
-    float audio_ring[kIpcAudioRingSize];
+
+    detail::CacheLineAtomicU64 audio_write_pos;
+    alignas(detail::kIpcCacheLine) float audio_ring[kIpcAudioRingSize];
 };
 
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+static_assert((alignof(SharedMemoryBlock) % detail::kIpcCacheLine) == 0);
 
 namespace
 {
@@ -64,8 +71,10 @@ namespace
 [[nodiscard]] bool is_block_ready(const SharedMemoryBlock* block) noexcept
 {
     return block != nullptr &&
-           block->magic.load(std::memory_order_acquire) == kIpcMagic &&
-           block->version.load(std::memory_order_relaxed) == kIpcVersion;
+           block->init_state.load(std::memory_order_acquire) == kIpcInitStateReady &&
+           block->init_magic == kIpcMagic &&
+           block->ipc_version == kIpcVersion &&
+           block->layout_bytes == static_cast<std::uint64_t>(sizeof(SharedMemoryBlock));
 }
 
 } // namespace
@@ -85,11 +94,26 @@ bool SharedControlChannel::open_or_create(const char* mapping_name) noexcept
         return false;
     }
 
+    HANDLE init_mutex = CreateMutexA(nullptr, FALSE, kDefaultInitMutexName);
+    if (init_mutex == nullptr)
+    {
+        return false;
+    }
+
+    const DWORD wait_res = WaitForSingleObject(init_mutex, 5000);
+    if (wait_res != WAIT_OBJECT_0 && wait_res != WAIT_ABANDONED)
+    {
+        CloseHandle(init_mutex);
+        return false;
+    }
+
     const DWORD size_low = static_cast<DWORD>(sizeof(SharedMemoryBlock));
     HANDLE handle = CreateFileMappingA(
         INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size_low, mapping_name);
     if (handle == nullptr)
     {
+        ReleaseMutex(init_mutex);
+        CloseHandle(init_mutex);
         return false;
     }
 
@@ -98,42 +122,35 @@ bool SharedControlChannel::open_or_create(const char* mapping_name) noexcept
     if (mapped == nullptr)
     {
         CloseHandle(handle);
+        ReleaseMutex(init_mutex);
+        CloseHandle(init_mutex);
         return false;
     }
 
     auto* block = static_cast<SharedMemoryBlock*>(mapped);
-    if (!already_exists)
+    if (!already_exists ||
+        block->init_state.load(std::memory_order_acquire) == kIpcInitStateUninit)
     {
         std::memset(mapped, 0, sizeof(SharedMemoryBlock));
+        block->init_state.store(kIpcInitStateInitializing, std::memory_order_relaxed);
+        block->init_magic = kIpcMagic;
+        block->ipc_version = kIpcVersion;
+        block->layout_bytes = static_cast<std::uint64_t>(sizeof(SharedMemoryBlock));
         block->control_tb.init();
         block->telemetry_tb.init();
-        block->version.store(kIpcVersion, std::memory_order_relaxed);
-        block->magic.store(kIpcMagic, std::memory_order_release);
+        block->init_state.store(kIpcInitStateReady, std::memory_order_release);
     }
-    else
+    else if (!is_block_ready(block))
     {
-        std::uint32_t m = block->magic.load(std::memory_order_acquire);
-        for (int spin = 0; spin < 50 && m == 0u; ++spin)
-        {
-            Sleep(1);
-            m = block->magic.load(std::memory_order_acquire);
-        }
-
-        const std::uint32_t v = block->version.load(std::memory_order_relaxed);
-        if (m == 0u)
-        {
-            block->control_tb.init();
-            block->telemetry_tb.init();
-            block->version.store(kIpcVersion, std::memory_order_relaxed);
-            block->magic.store(kIpcMagic, std::memory_order_release);
-        }
-        else if (m != kIpcMagic || v != kIpcVersion)
-        {
-            UnmapViewOfFile(mapped);
-            CloseHandle(handle);
-            return false;
-        }
+        UnmapViewOfFile(mapped);
+        CloseHandle(handle);
+        ReleaseMutex(init_mutex);
+        CloseHandle(init_mutex);
+        return false;
     }
+
+    ReleaseMutex(init_mutex);
+    CloseHandle(init_mutex);
 
     mapping_handle_ = handle;
     block_ = block;
@@ -146,6 +163,8 @@ bool SharedControlChannel::open_or_create(const char* mapping_name) noexcept
 
 void SharedControlChannel::close() noexcept
 {
+    release_writer_lock();
+
 #ifdef _WIN32
     if (block_ != nullptr)
     {
@@ -168,6 +187,134 @@ bool SharedControlChannel::is_open() const noexcept
     return block_ != nullptr;
 }
 
+bool SharedControlChannel::acquire_writer_lock(const char* mutex_name) noexcept
+{
+#ifdef _WIN32
+    if (writer_mutex_handle_ != nullptr)
+    {
+        return true;
+    }
+    if (mutex_name == nullptr || mutex_name[0] == '\0')
+    {
+        return false;
+    }
+
+    HANDLE mutex = CreateMutexA(nullptr, FALSE, mutex_name);
+    if (mutex == nullptr)
+    {
+        return false;
+    }
+
+    const DWORD wait_res = WaitForSingleObject(mutex, 0);
+    if (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED)
+    {
+        writer_mutex_handle_ = mutex;
+        return true;
+    }
+
+    CloseHandle(mutex);
+    return false;
+#else
+    (void)mutex_name;
+    return false;
+#endif
+}
+
+void SharedControlChannel::release_writer_lock() noexcept
+{
+#ifdef _WIN32
+    if (writer_mutex_handle_ != nullptr)
+    {
+        HANDLE mutex = static_cast<HANDLE>(writer_mutex_handle_);
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+        writer_mutex_handle_ = nullptr;
+    }
+#else
+    writer_mutex_handle_ = nullptr;
+#endif
+}
+
+bool SharedControlChannel::is_writer() const noexcept
+{
+    return writer_mutex_handle_ != nullptr;
+}
+
+void sanitize_control_payload(ControlPayload& payload) noexcept
+{
+    payload.master_bypass = (payload.master_bypass != 0u) ? 1u : 0u;
+    payload.loudness_match_bypass = (payload.loudness_match_bypass != 0u) ? 1u : 0u;
+    if (payload.crossfeed_mode > static_cast<std::uint8_t>(AURALYZE_CROSSFEED_STRONG))
+    {
+        payload.crossfeed_mode = static_cast<std::uint8_t>(AURALYZE_CROSSFEED_OFF);
+    }
+
+    payload.limiter_ceiling_db = std::isfinite(payload.limiter_ceiling_db)
+                                     ? std::clamp(payload.limiter_ceiling_db, -12.0, -0.1)
+                                     : -0.3;
+    payload.limiter_release_ms = std::isfinite(payload.limiter_release_ms)
+                                     ? std::clamp(payload.limiter_release_ms, 5.0, 500.0)
+                                     : 50.0;
+    payload.personal_preamp_db = std::isfinite(payload.personal_preamp_db)
+                                     ? std::clamp(payload.personal_preamp_db, -24.0, 12.0)
+                                     : 0.0;
+
+    if (payload.personal_band_count > static_cast<std::uint32_t>(kIpcMaxPersonalBands))
+    {
+        payload.personal_band_count = static_cast<std::uint32_t>(kIpcMaxPersonalBands);
+    }
+
+    for (std::size_t i = 0; i < kIpcMaxPersonalBands; ++i)
+    {
+        SharedBandParams& b = payload.personal_bands[i];
+        b.enabled = (b.enabled != 0u) ? 1u : 0u;
+        if (b.filter_type > static_cast<std::uint8_t>(AURALYZE_FILTER_ALL_PASS))
+        {
+            b.filter_type = static_cast<std::uint8_t>(AURALYZE_FILTER_BELL);
+        }
+        b.freq_hz = std::isfinite(b.freq_hz) ? std::clamp(b.freq_hz, 20.0, 20000.0) : 1000.0;
+        b.q = std::isfinite(b.q) ? std::clamp(b.q, 0.1, 20.0) : 0.7071067811865476;
+        b.gain_db = std::isfinite(b.gain_db) ? std::clamp(b.gain_db, -24.0, 24.0) : 0.0;
+    }
+
+    if (payload.autoeq_text_len >= kIpcMaxAutoEqBytes)
+    {
+        payload.autoeq_text_len = static_cast<std::uint32_t>(kIpcMaxAutoEqBytes - 1);
+    }
+    payload.autoeq_text[payload.autoeq_text_len] = '\0';
+}
+
+bool sanitize_output_block(float* interleaved,
+                           std::size_t frames,
+                           std::size_t channels) noexcept
+{
+    if (interleaved == nullptr || frames == 0 || channels == 0)
+    {
+        return false;
+    }
+
+    bool caught_non_finite = false;
+    const std::size_t total_samples = frames * channels;
+    for (std::size_t i = 0; i < total_samples; ++i)
+    {
+        const float s = interleaved[i];
+        if (!std::isfinite(s))
+        {
+            interleaved[i] = 0.0f;
+            caught_non_finite = true;
+        }
+        else if (s > 1.0f)
+        {
+            interleaved[i] = 1.0f;
+        }
+        else if (s < -1.0f)
+        {
+            interleaved[i] = -1.0f;
+        }
+    }
+    return caught_non_finite;
+}
+
 void SharedControlChannel::publish_control(const ControlPayload& payload) noexcept
 {
     if (!is_block_ready(block_))
@@ -175,22 +322,9 @@ void SharedControlChannel::publish_control(const ControlPayload& payload) noexce
         return;
     }
 
-    if (payload.autoeq_text_len >= kIpcMaxAutoEqBytes ||
-        payload.autoeq_text[payload.autoeq_text_len] != '\0')
-    {
-        ControlPayload sanitized = payload;
-        if (sanitized.autoeq_text_len >= kIpcMaxAutoEqBytes)
-        {
-            sanitized.autoeq_text_len = static_cast<std::uint32_t>(kIpcMaxAutoEqBytes - 1);
-        }
-        sanitized.autoeq_text[sanitized.autoeq_text_len] = '\0';
-        block_->control_tb.publish(sanitized);
-    }
-    else
-    {
-        block_->control_tb.publish(payload);
-    }
-
+    ControlPayload sanitized = payload;
+    sanitize_control_payload(sanitized);
+    block_->control_tb.publish(sanitized);
     block_->control_initialized.store(1u, std::memory_order_release);
 }
 
@@ -253,7 +387,7 @@ void SharedControlChannel::publish_mono_audio(const float* mono_samples, std::si
         return;
     }
 
-    const std::uint64_t pos = block_->audio_write_pos.load(std::memory_order_relaxed);
+    const std::uint64_t pos = block_->audio_write_pos.value.load(std::memory_order_relaxed);
     constexpr std::uint64_t kMask = static_cast<std::uint64_t>(kIpcAudioRingSize - 1);
     for (std::size_t i = 0; i < count; ++i)
     {
@@ -262,8 +396,8 @@ void SharedControlChannel::publish_mono_audio(const float* mono_samples, std::si
         block_->audio_ring[idx] = mono_samples[i];
     }
 
-    block_->audio_write_pos.store(pos + static_cast<std::uint64_t>(count),
-                                  std::memory_order_release);
+    block_->audio_write_pos.value.store(pos + static_cast<std::uint64_t>(count),
+                                        std::memory_order_release);
 }
 
 std::size_t SharedControlChannel::read_mono_audio(std::uint64_t& last_read_pos,
@@ -275,7 +409,7 @@ std::size_t SharedControlChannel::read_mono_audio(std::uint64_t& last_read_pos,
         return 0;
     }
 
-    const std::uint64_t write_pos = block_->audio_write_pos.load(std::memory_order_acquire);
+    const std::uint64_t write_pos = block_->audio_write_pos.value.load(std::memory_order_acquire);
     if (write_pos <= last_read_pos)
     {
         return 0;

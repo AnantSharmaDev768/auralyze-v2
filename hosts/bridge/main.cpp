@@ -176,6 +176,8 @@ void duplex_audio_callback(ma_device* device,
 
     if (state->ipc.poll_control(state->polled_payload))
     {
+        auralyze::ipc::sanitize_control_payload(state->polled_payload);
+
         const std::uint64_t next_seq =
             (state->polled_payload.sequence != 0u)
                 ? state->polled_payload.sequence
@@ -199,6 +201,11 @@ void duplex_audio_callback(ma_device* device,
     }
 
     (void)auralyze_process_f32_interleaved(state->handle, out_f32, 2, frame_count);
+
+    if (auralyze::ipc::sanitize_output_block(out_f32, static_cast<std::size_t>(frame_count), 2))
+    {
+        (void)auralyze_reset(state->handle);
+    }
 
     float mono_chunk[256]{};
     ma_uint32 offset = 0;
@@ -522,7 +529,7 @@ void print_usage()
         "  auralyze_bridge --list\n"
         "  auralyze_bridge --self-test\n"
         "  auralyze_bridge --in <index|substring> --out <index|substring> "
-        "[--sr 48000] [--period-ms 10] [--ipc Local\\AuralyzeV2ControlV3] "
+        "[--sr 48000] [--period-ms 10] [--ipc Local\\AuralyzeV2ControlV4] "
         "[--soak] [--soak-interval 10] [--soak-log <filepath>]\n",
         auralyze_version_string());
 }
@@ -683,6 +690,7 @@ int main(int argc, char** argv)
     }
     else if (state.ipc.read_latest_control(state.polled_payload))
     {
+        auralyze::ipc::sanitize_control_payload(state.polled_payload);
         const std::uint64_t init_seq =
             (state.polled_payload.sequence != 0u) ? state.polled_payload.sequence : 1u;
         state.last_control_seq.store(init_seq, std::memory_order_relaxed);

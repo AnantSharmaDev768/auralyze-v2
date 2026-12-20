@@ -108,10 +108,13 @@ void StudioModel::init(double sample_rate, std::size_t num_channels) noexcept
 
 #if defined(AURALYZE_HAS_IPC)
     bridge_audio_read_pos_ = 0;
-    (void)ipc_channel_.open_or_create();
-    if (sync_to_bridge_)
+    if (ipc_channel_.open_or_create())
     {
-        publish_bridge_state();
+        (void)ipc_channel_.acquire_writer_lock();
+        if (sync_to_bridge_ && ipc_channel_.is_writer())
+        {
+            publish_bridge_state();
+        }
     }
 #endif
 }
@@ -170,6 +173,7 @@ void StudioModel::shutdown() noexcept
     live_audio_active_ = false;
     stop_headless_thread();
 #if defined(AURALYZE_HAS_IPC)
+    ipc_channel_.release_writer_lock();
     ipc_channel_.close();
     bridge_audio_read_pos_ = 0;
 #endif
@@ -611,6 +615,10 @@ void StudioModel::set_sync_to_bridge(bool enabled) noexcept
         {
             (void)ipc_channel_.open_or_create();
         }
+        if (!ipc_channel_.is_writer())
+        {
+            (void)ipc_channel_.acquire_writer_lock();
+        }
         publish_bridge_state();
     }
 #endif
@@ -625,6 +633,15 @@ bool StudioModel::bridge_active() const noexcept
     }
     auralyze::ipc::TelemetrySnapshot snap{};
     return ipc_channel_.read_telemetry(snap) && (snap.bridge_active != 0);
+#else
+    return false;
+#endif
+}
+
+bool StudioModel::bridge_read_only() const noexcept
+{
+#if defined(AURALYZE_HAS_IPC)
+    return ipc_channel_.is_open() && !ipc_channel_.is_writer();
 #else
     return false;
 #endif
@@ -705,6 +722,10 @@ void StudioModel::publish_bridge_state() noexcept
         return;
     }
     if (!ipc_channel_.is_open() && !ipc_channel_.open_or_create())
+    {
+        return;
+    }
+    if (!ipc_channel_.is_writer())
     {
         return;
     }

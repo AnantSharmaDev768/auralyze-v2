@@ -72,10 +72,22 @@ if(AURALYZE_BUILD_C_SDK AND TARGET auralyze_c)
                 $<TARGET_FILE_DIR:test_c_api>
             COMMENT "Copying auralyze_c.dll next to test_c_api"
         )
+    elseif(UNIX AND NOT APPLE)
+        target_link_libraries(test_c_api PRIVATE m)
     endif()
 
     add_test(NAME CApiPureC11Test COMMAND test_c_api)
 endif()
+
+add_executable(auralyze_rt_alloc_test test_rt_zero_alloc.cpp)
+target_link_libraries(auralyze_rt_alloc_test PRIVATE auralyze::core)
+target_compile_features(auralyze_rt_alloc_test PRIVATE cxx_std_20)
+target_compile_options(auralyze_rt_alloc_test
+    PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /WX>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic -Werror>
+)
+add_test(NAME RtZeroAllocTest COMMAND auralyze_rt_alloc_test)
 
 if(AURALYZE_BUILD_BRIDGE AND TARGET auralyze_ipc AND TARGET auralyze_bridge)
     target_sources(auralyze_tests PRIVATE test_ipc_bridge.cpp)

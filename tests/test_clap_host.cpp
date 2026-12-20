@@ -1,5 +1,13 @@
 #include "plugin_entry.hpp"
 
+#ifdef _MSC_VER
+    #pragma warning(push, 0)
+#endif
+#include <clap/clap.h>
+#ifdef _MSC_VER
+    #pragma warning(pop)
+#endif
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -10,6 +18,11 @@
 #include <numbers>
 #include <string>
 #include <vector>
+
+namespace auralyze::clap_host
+{
+const void* CLAP_ABI clap_entry_get_factory(const char* factory_id);
+}
 
 namespace
 {
@@ -89,6 +102,34 @@ TEST(ClapHostTest, ActivatesProcessesBlocksRespectsCeilingAndRoundTripsState)
 
     restored->deactivate();
     proc->deactivate();
+
+    // Verify CLAP_EXT_LATENCY plugin delay compensation (PDC) reporting
+    const auto* factory = static_cast<const clap_plugin_factory_t*>(
+        auralyze::clap_host::clap_entry_get_factory(CLAP_PLUGIN_FACTORY_ID));
+    ASSERT_NE(factory, nullptr);
+    const clap_plugin_descriptor_t* desc = factory->get_plugin_descriptor(factory, 0);
+    ASSERT_NE(desc, nullptr);
+
+    clap_host_t dummy_host{};
+    dummy_host.clap_version = CLAP_VERSION_INIT;
+    dummy_host.get_extension = [](const clap_host_t*, const char*) -> const void* { return nullptr; };
+    dummy_host.request_restart = [](const clap_host_t*) {};
+    dummy_host.request_process = [](const clap_host_t*) {};
+    dummy_host.request_callback = [](const clap_host_t*) {};
+
+    const clap_plugin_t* plugin = factory->create_plugin(factory, &dummy_host, desc->id);
+    ASSERT_NE(plugin, nullptr);
+    ASSERT_TRUE(plugin->init(plugin));
+    ASSERT_TRUE(plugin->activate(plugin, kSampleRate, 64, 512));
+
+    const auto* latency = static_cast<const clap_plugin_latency_t*>(
+        plugin->get_extension(plugin, CLAP_EXT_LATENCY));
+    ASSERT_NE(latency, nullptr);
+    ASSERT_NE(latency->get, nullptr);
+    EXPECT_EQ(latency->get(plugin), 72u);
+
+    plugin->deactivate(plugin);
+    plugin->destroy(plugin);
 }
 
 } // namespace

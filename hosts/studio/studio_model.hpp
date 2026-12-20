@@ -100,6 +100,7 @@ public:
     void set_sync_to_bridge(bool enabled) noexcept;
     [[nodiscard]] bool sync_to_bridge() const noexcept { return sync_to_bridge_; }
     [[nodiscard]] bool bridge_active() const noexcept;
+    [[nodiscard]] bool bridge_read_only() const noexcept;
     [[nodiscard]] EngineTelemetry active_telemetry() const noexcept;
     void pump_bridge_spectrum() noexcept;
     [[nodiscard]] double spectrum_sample_rate() const noexcept;

@@ -25,3 +25,82 @@ jobs:
 
       - name: Test
         run: ctest --preset win-msvc-release --output-on-failure
+
+  linux-clang-asan-ubsan:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang and Ninja
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang ninja-build
+
+      - name: Configure (ASan + UBSan)
+        run: >
+          cmake -S . -B build-asan -G Ninja
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g"
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g"
+          -DAURALYZE_BUILD_STUDIO=OFF
+          -DAURALYZE_BUILD_BRIDGE=OFF
+          -DAURALYZE_BUILD_PLUGIN_HOST=OFF
+          -DAURALYZE_BUILD_CLI=OFF
+
+      - name: Build (ASan + UBSan)
+        run: cmake --build build-asan --target auralyze_c auralyze_tests test_c_api
+
+      - name: Test (ASan + UBSan)
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-asan --output-on-failure -E RtZeroAllocTest
+
+      - name: Configure Release for RtZeroAllocTest
+        run: >
+          cmake -S . -B build-linux-release -G Ninja
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_BUILD_TYPE=Release
+          -DAURALYZE_BUILD_STUDIO=OFF
+          -DAURALYZE_BUILD_BRIDGE=OFF
+          -DAURALYZE_BUILD_PLUGIN_HOST=OFF
+          -DAURALYZE_BUILD_CLI=OFF
+
+      - name: Build and run RtZeroAllocTest
+        run: >
+          cmake --build build-linux-release --target auralyze_rt_alloc_test &&
+          ./build-linux-release/tests/auralyze_rt_alloc_test
+
+  linux-clang-tsan:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang and Ninja
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang ninja-build
+
+      - name: Configure (TSan)
+        run: >
+          cmake -S . -B build-tsan -G Ninja
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1 -g"
+          -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1 -g"
+          -DAURALYZE_BUILD_STUDIO=OFF
+          -DAURALYZE_BUILD_BRIDGE=OFF
+          -DAURALYZE_BUILD_PLUGIN_HOST=OFF
+          -DAURALYZE_BUILD_CLI=OFF
+
+      - name: Build (TSan)
+        run: cmake --build build-tsan --target auralyze_c auralyze_tests test_c_api
+
+      - name: Test (TSan)
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build-tsan --output-on-failure -E RtZeroAllocTest

@@ -45,6 +45,7 @@ int main(void)
     const char* version = auralyze_version_string();
     CHECK(version != NULL);
     CHECK(strlen(version) > 0);
+    CHECK(auralyze_abi_version() == AURALYZE_C_ABI_VERSION);
 
     /* Null handle & invalid argument checks */
     CHECK(auralyze_prepare(NULL, 48000.0, 2, 1.5) == AURALYZE_ERR_NULL_ARG);

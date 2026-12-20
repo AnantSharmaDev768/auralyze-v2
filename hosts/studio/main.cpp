@@ -461,7 +461,15 @@ int main()
             ImGui::SameLine();
             if (model.bridge_active())
             {
-                ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.45f, 1.0f), "[Bridge Live]");
+                if (model.bridge_read_only())
+                {
+                    ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.25f, 1.0f),
+                                       "[Bridge Live - Read Only]");
+                }
+                else
+                {
+                    ImGui::TextColored(ImVec4(0.30f, 0.90f, 0.45f, 1.0f), "[Bridge Live]");
+                }
             }
             else
             {

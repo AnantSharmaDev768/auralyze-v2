@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -364,4 +365,143 @@ TEST(IpcBridgeTest, TripleBufferConcurrentStressZeroTearing)
     ASSERT_TRUE(bridge.read_latest_control(final_latest));
     EXPECT_EQ(final_latest.sequence, kNumPublishes);
     verify_deterministic_payload(final_latest);
+}
+
+TEST(IpcBridgeTest, SanitizePayloadRejectsNanInfAndExtremeValues)
+{
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const double ninf = -std::numeric_limits<double>::infinity();
+
+    auralyze::ipc::ControlPayload p{};
+    p.master_bypass = 99u;
+    p.loudness_match_bypass = 42u;
+    p.crossfeed_mode = 255u;
+    p.limiter_ceiling_db = pinf;
+    p.limiter_release_ms = qnan;
+    p.personal_preamp_db = ninf;
+    p.personal_band_count = 999u;
+
+    p.personal_bands[0].enabled = 7u;
+    p.personal_bands[0].filter_type = 200u;
+    p.personal_bands[0].freq_hz = qnan;
+    p.personal_bands[0].q = pinf;
+    p.personal_bands[0].gain_db = ninf;
+
+    p.personal_bands[1].freq_hz = 1.0;       // below 20 Hz
+    p.personal_bands[1].q = 0.001;           // below 0.1
+    p.personal_bands[1].gain_db = 999.0;     // above +24 dB
+
+    p.personal_bands[2].freq_hz = 999999.0;  // above 20 kHz
+    p.personal_bands[2].q = 999.0;           // above 20.0
+    p.personal_bands[2].gain_db = -999.0;    // below -24 dB
+
+    p.autoeq_text_len = 999999u;
+
+    auralyze::ipc::sanitize_control_payload(p);
+
+    EXPECT_EQ(p.master_bypass, 1u);
+    EXPECT_EQ(p.loudness_match_bypass, 1u);
+    EXPECT_EQ(p.crossfeed_mode, static_cast<std::uint8_t>(AURALYZE_CROSSFEED_OFF));
+    EXPECT_DOUBLE_EQ(p.limiter_ceiling_db, -0.3);
+    EXPECT_DOUBLE_EQ(p.limiter_release_ms, 50.0);
+    EXPECT_DOUBLE_EQ(p.personal_preamp_db, 0.0);
+    EXPECT_EQ(p.personal_band_count, static_cast<std::uint32_t>(auralyze::ipc::kIpcMaxPersonalBands));
+
+    EXPECT_EQ(p.personal_bands[0].enabled, 1u);
+    EXPECT_EQ(p.personal_bands[0].filter_type, static_cast<std::uint8_t>(AURALYZE_FILTER_BELL));
+    EXPECT_DOUBLE_EQ(p.personal_bands[0].freq_hz, 1000.0);
+    EXPECT_DOUBLE_EQ(p.personal_bands[0].q, 0.7071067811865476);
+    EXPECT_DOUBLE_EQ(p.personal_bands[0].gain_db, 0.0);
+
+    EXPECT_DOUBLE_EQ(p.personal_bands[1].freq_hz, 20.0);
+    EXPECT_DOUBLE_EQ(p.personal_bands[1].q, 0.1);
+    EXPECT_DOUBLE_EQ(p.personal_bands[1].gain_db, 24.0);
+
+    EXPECT_DOUBLE_EQ(p.personal_bands[2].freq_hz, 20000.0);
+    EXPECT_DOUBLE_EQ(p.personal_bands[2].q, 20.0);
+    EXPECT_DOUBLE_EQ(p.personal_bands[2].gain_db, -24.0);
+
+    EXPECT_EQ(p.autoeq_text_len, static_cast<std::uint32_t>(auralyze::ipc::kIpcMaxAutoEqBytes - 1));
+    EXPECT_EQ(p.autoeq_text[p.autoeq_text_len], '\0');
+
+    // Finite extreme values for ceiling/release/preamp
+    p.limiter_ceiling_db = 6.0;
+    p.limiter_release_ms = 5000.0;
+    p.personal_preamp_db = 50.0;
+    auralyze::ipc::sanitize_control_payload(p);
+    EXPECT_DOUBLE_EQ(p.limiter_ceiling_db, -0.1);
+    EXPECT_DOUBLE_EQ(p.limiter_release_ms, 500.0);
+    EXPECT_DOUBLE_EQ(p.personal_preamp_db, 12.0);
+
+    p.limiter_ceiling_db = -60.0;
+    p.limiter_release_ms = 0.5;
+    p.personal_preamp_db = -60.0;
+    auralyze::ipc::sanitize_control_payload(p);
+    EXPECT_DOUBLE_EQ(p.limiter_ceiling_db, -12.0);
+    EXPECT_DOUBLE_EQ(p.limiter_release_ms, 5.0);
+    EXPECT_DOUBLE_EQ(p.personal_preamp_db, -24.0);
+
+    // Single-writer mutex exclusion check (Win32 mutexes are recursive on the same thread,
+    // so acquire from a second thread to verify cross-thread / cross-process exclusion).
+    const std::string writer_mutex = make_unique_shm_name("WriterLock");
+    auralyze::ipc::SharedControlChannel w1;
+    auralyze::ipc::SharedControlChannel w2;
+    EXPECT_TRUE(w1.acquire_writer_lock(writer_mutex.c_str()));
+    EXPECT_TRUE(w1.is_writer());
+
+    bool w2_acquired_while_held = true;
+    bool w2_is_writer_while_held = true;
+    std::thread contender([&]() {
+        w2_acquired_while_held = w2.acquire_writer_lock(writer_mutex.c_str());
+        w2_is_writer_while_held = w2.is_writer();
+    });
+    contender.join();
+    EXPECT_FALSE(w2_acquired_while_held);
+    EXPECT_FALSE(w2_is_writer_while_held);
+
+    w1.release_writer_lock();
+    EXPECT_FALSE(w1.is_writer());
+
+    bool w2_acquired_after_release = false;
+    std::thread contender2([&]() {
+        w2_acquired_after_release = w2.acquire_writer_lock(writer_mutex.c_str());
+        w2.release_writer_lock();
+    });
+    contender2.join();
+    EXPECT_TRUE(w2_acquired_after_release);
+}
+
+TEST(IpcBridgeTest, SanitizeOutputClampsNanInfAndHardCeiling)
+{
+    // Clean in-range buffer returns false and stays unmodified
+    std::array<float, 4> clean{-0.5f, 0.25f, -0.99f, 0.99f};
+    EXPECT_FALSE(auralyze::ipc::sanitize_output_block(clean.data(), 2, 2));
+    EXPECT_FLOAT_EQ(clean[0], -0.5f);
+    EXPECT_FLOAT_EQ(clean[1], 0.25f);
+    EXPECT_FLOAT_EQ(clean[2], -0.99f);
+    EXPECT_FLOAT_EQ(clean[3], 0.99f);
+
+    // Over-range finite values clamp to [-1, 1] without triggering non-finite reset
+    std::array<float, 4> hot{-3.5f, 2.25f, -1.01f, 1.01f};
+    EXPECT_FALSE(auralyze::ipc::sanitize_output_block(hot.data(), 2, 2));
+    EXPECT_FLOAT_EQ(hot[0], -1.0f);
+    EXPECT_FLOAT_EQ(hot[1], 1.0f);
+    EXPECT_FLOAT_EQ(hot[2], -1.0f);
+    EXPECT_FLOAT_EQ(hot[3], 1.0f);
+
+    // Non-finite samples become 0.0f and return true
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    std::array<float, 6> bad{qnan, pinf, ninf, 4.0f, -4.0f, 0.3f};
+    EXPECT_TRUE(auralyze::ipc::sanitize_output_block(bad.data(), 3, 2));
+    EXPECT_FLOAT_EQ(bad[0], 0.0f);
+    EXPECT_FLOAT_EQ(bad[1], 0.0f);
+    EXPECT_FLOAT_EQ(bad[2], 0.0f);
+    EXPECT_FLOAT_EQ(bad[3], 1.0f);
+    EXPECT_FLOAT_EQ(bad[4], -1.0f);
+    EXPECT_FLOAT_EQ(bad[5], 0.3f);
+
+    EXPECT_FALSE(auralyze::ipc::sanitize_output_block(nullptr, 4, 2));
 }

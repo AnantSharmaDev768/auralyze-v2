@@ -5,6 +5,21 @@ All notable changes to Auralyze v2 are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-20
+
+### Added
+- Portable `ScopedDenormalGuard` supporting AArch64 `FPCR` Flush-to-Zero (`FZ` bit 24) via `mrs`/`msr` (Clang/GCC) and `_ReadStatusReg`/`_WriteStatusReg` (MSVC ARM64), alongside x86/x64 MXCSR FTZ/DAZ and a documented no-op fallback.
+- Standalone zero-allocation trap test `RtZeroAllocTest` (`tests/test_rt_zero_alloc.cpp`) overriding global `operator new` / `operator new[]` (aligned and unaligned) to prove 0 heap allocations across 200 modulated `AuralyzeEngine::process()` blocks.
+- C11 ABI version export `auralyze_abi_version()` (`AURALYZE_C_ABI_VERSION = 0x00020100u`), `AURALYZE_ERR_INTERNAL`, `AURALYZE_NOEXCEPT` exception-firewall annotations, and thread-safety documentation in `core/include/auralyze/auralyze_c_api.h`.
+- Shared-memory init sentinel (`init_magic`, `ipc_version`, `layout_bytes`, `init_state == 2u`, `Local\AuralyzeV2InitMutex`), `alignas(64)` cache-line isolation for `TripleBuffer<T>` and `audio_ring`, and non-blocking single-writer Studio guard (`Local\AuralyzeV2StudioWriterMutex`, degrading secondary instances to `[Bridge Live - Read Only]`) (`kIpcVersion = 4u`, `Local\AuralyzeV2ControlV4`).
+- Ear-safety helpers `sanitize_control_payload` and `sanitize_output_block` wired into `hosts/bridge/main.cpp` with unit tests `IpcBridgeTest.SanitizePayloadRejectsNanInfAndExtremeValues` and `IpcBridgeTest.SanitizeOutputClampsNanInfAndHardCeiling`.
+- `CLAP_EXT_LATENCY` plugin delay compensation (PDC) assertion in `ClapHostTest`.
+- Linux Clang (`ubuntu-24.04`) CI jobs in `.github/workflows/ci.yml`: `linux-clang-asan-ubsan` (plus clean Release `RtZeroAllocTest`) and `linux-clang-tsan`.
+
+### Changed
+- Clarified limiter terminology in [`README.md`](README.md) as a **sample-peak lookahead limiter** (O(1) amortized monotonic min-deque; inter-sample true peaks require ~1 dB DAC headroom or future 4x oversampling).
+- Updated version metadata to `2.1.0` (**63 / 63** CTest targets passing under MSVC `/W4 /WX`).
+
 ## [2.0.2] - 2026-12-13
 
 ### Added

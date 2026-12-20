@@ -65,12 +65,31 @@ namespace
 extern "C"
 {
 
-const char* auralyze_version_string(void)
+uint32_t auralyze_abi_version(void) noexcept
 {
-    return "2.0.0";
+    try
+    {
+        return AURALYZE_C_ABI_VERSION;
+    }
+    catch (...)
+    {
+        return 0u;
+    }
 }
 
-AuralyzeHandle* auralyze_create(void)
+const char* auralyze_version_string(void) noexcept
+{
+    try
+    {
+        return "2.1.0";
+    }
+    catch (...)
+    {
+        return nullptr;
+    }
+}
+
+AuralyzeHandle* auralyze_create(void) noexcept
 {
     try
     {
@@ -91,7 +110,7 @@ AuralyzeHandle* auralyze_create(void)
     }
 }
 
-void auralyze_destroy(AuralyzeHandle* handle)
+void auralyze_destroy(AuralyzeHandle* handle) noexcept
 {
     try
     {
@@ -105,7 +124,7 @@ void auralyze_destroy(AuralyzeHandle* handle)
 AuralyzeStatus auralyze_prepare(AuralyzeHandle* handle,
                                 double sample_rate,
                                 size_t num_channels,
-                                double limiter_lookahead_ms)
+                                double limiter_lookahead_ms) noexcept
 {
     if (handle == nullptr)
     {
@@ -125,11 +144,11 @@ AuralyzeStatus auralyze_prepare(AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
-AuralyzeStatus auralyze_reset(AuralyzeHandle* handle)
+AuralyzeStatus auralyze_reset(AuralyzeHandle* handle) noexcept
 {
     if (handle == nullptr)
     {
@@ -143,11 +162,11 @@ AuralyzeStatus auralyze_reset(AuralyzeHandle* handle)
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
-size_t auralyze_latency_samples(const AuralyzeHandle* handle)
+size_t auralyze_latency_samples(const AuralyzeHandle* handle) noexcept
 {
     if (handle == nullptr)
     {
@@ -166,7 +185,7 @@ size_t auralyze_latency_samples(const AuralyzeHandle* handle)
 
 AuralyzeStatus auralyze_load_headphone_autoeq(AuralyzeHandle* handle,
                                               const char* autoeq_text,
-                                              bool immediate)
+                                              bool immediate) noexcept
 {
     if (handle == nullptr || autoeq_text == nullptr)
     {
@@ -187,14 +206,14 @@ AuralyzeStatus auralyze_load_headphone_autoeq(AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
 AuralyzeStatus auralyze_set_personal_band(AuralyzeHandle* handle,
                                           size_t band_index,
                                           const AuralyzeBandParams* params,
-                                          bool immediate)
+                                          bool immediate) noexcept
 {
     if (handle == nullptr || params == nullptr)
     {
@@ -234,13 +253,13 @@ AuralyzeStatus auralyze_set_personal_band(AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
 AuralyzeStatus auralyze_set_personal_preamp_db(AuralyzeHandle* handle,
                                                double preamp_db,
-                                               bool immediate)
+                                               bool immediate) noexcept
 {
     if (handle == nullptr)
     {
@@ -264,13 +283,13 @@ AuralyzeStatus auralyze_set_personal_preamp_db(AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
 AuralyzeStatus auralyze_set_crossfeed(AuralyzeHandle* handle,
                                       AuralyzeCrossfeedPreset preset,
-                                      bool immediate)
+                                      bool immediate) noexcept
 {
     if (handle == nullptr)
     {
@@ -322,14 +341,14 @@ AuralyzeStatus auralyze_set_crossfeed(AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
 AuralyzeStatus auralyze_set_limiter(AuralyzeHandle* handle,
                                     double ceiling_db,
                                     double release_ms,
-                                    bool immediate)
+                                    bool immediate) noexcept
 {
     if (handle == nullptr)
     {
@@ -357,11 +376,13 @@ AuralyzeStatus auralyze_set_limiter(AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
-AuralyzeStatus auralyze_set_master_bypass(AuralyzeHandle* handle, bool bypassed, bool immediate)
+AuralyzeStatus auralyze_set_master_bypass(AuralyzeHandle* handle,
+                                          bool bypassed,
+                                          bool immediate) noexcept
 {
     if (handle == nullptr)
     {
@@ -381,13 +402,13 @@ AuralyzeStatus auralyze_set_master_bypass(AuralyzeHandle* handle, bool bypassed,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
 AuralyzeStatus auralyze_set_loudness_match_bypass(AuralyzeHandle* handle,
                                                   bool enabled,
-                                                  bool immediate)
+                                                  bool immediate) noexcept
 {
     if (handle == nullptr)
     {
@@ -407,14 +428,14 @@ AuralyzeStatus auralyze_set_loudness_match_bypass(AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
 AuralyzeStatus auralyze_process_f32_planar(AuralyzeHandle* handle,
                                            float* const* channels,
                                            size_t num_channels,
-                                           size_t num_frames)
+                                           size_t num_frames) noexcept
 {
     if (handle == nullptr || channels == nullptr)
     {
@@ -445,14 +466,14 @@ AuralyzeStatus auralyze_process_f32_planar(AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
 AuralyzeStatus auralyze_process_f32_interleaved(AuralyzeHandle* handle,
                                                 float* interleaved,
                                                 size_t num_channels,
-                                                size_t num_frames)
+                                                size_t num_frames) noexcept
 {
     if (handle == nullptr || interleaved == nullptr)
     {
@@ -505,12 +526,12 @@ AuralyzeStatus auralyze_process_f32_interleaved(AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
 AuralyzeStatus auralyze_get_telemetry(const AuralyzeHandle* handle,
-                                      AuralyzeTelemetry* out_telemetry)
+                                      AuralyzeTelemetry* out_telemetry) noexcept
 {
     if (handle == nullptr || out_telemetry == nullptr)
     {
@@ -530,7 +551,7 @@ AuralyzeStatus auralyze_get_telemetry(const AuralyzeHandle* handle,
     }
     catch (...)
     {
-        return AURALYZE_ERR_INVALID_ARG;
+        return AURALYZE_ERR_INTERNAL;
     }
 }
 
