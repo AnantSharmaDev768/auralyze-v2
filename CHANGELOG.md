@@ -5,6 +5,13 @@ All notable changes to Auralyze v2 are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2026-12-20
+
+### Fixed
+- Enabled `POSITION_INDEPENDENT_CODE ON` on `auralyze_core` in `core/CMakeLists.txt`, fixing `linux-clang-asan-ubsan` shared-library linking of `core/libauralyze_c.so`.
+- Re-initialize shared memory if `Local\AuralyzeV2InitMutex` is acquired as `WAIT_ABANDONED` while `init_state != kIpcInitStateReady` (crash recovery mid-init).
+- Packaged `auralyze-v2.1.1-win64.zip` with a clean top-level `auralyze-v2.1.1-win64/` folder and removed the stray `imgui.ini` file.
+
 ## [2.1.0] - 2026-12-20
 
 ### Added

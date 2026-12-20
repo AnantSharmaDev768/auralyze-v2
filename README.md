@@ -87,7 +87,7 @@ Measured on `Intel(R) Core(TM) i5-7300HQ CPU @ 2.50GHz`, Windows x64 (`win-msvc-
 
 ### Option A — Portable Windows x64 Release
 Download the latest prebuilt Windows x64 suite (Studio, Bridge, CLI, CLAP/VST3/Standalone plugins, and C11 OEM SDK) from:
-- **[Latest Release (`auralyze-v2.1.0-win64.zip`)](https://github.com/AnantSharmaDev768/auralyze-v2/releases/latest)**
+- **[Latest Release (`auralyze-v2.1.1-win64.zip`)](https://github.com/AnantSharmaDev768/auralyze-v2/releases/latest)**
 
 Unzip and run `auralyze_studio.exe` for standalone playback, or follow the 4-step VB-Cable setup below to process all Windows desktop audio system-wide.
 

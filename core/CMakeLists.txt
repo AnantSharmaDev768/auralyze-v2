@@ -11,6 +11,10 @@ add_library(auralyze_core STATIC
 
 add_library(auralyze::core ALIAS auralyze_core)
 
+set_target_properties(auralyze_core PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+)
+
 target_include_directories(auralyze_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include

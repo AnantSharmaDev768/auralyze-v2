@@ -128,8 +128,11 @@ bool SharedControlChannel::open_or_create(const char* mapping_name) noexcept
     }
 
     auto* block = static_cast<SharedMemoryBlock*>(mapped);
+    const bool abandoned_init = (wait_res == WAIT_ABANDONED);
+    const std::uint32_t cur_state = block->init_state.load(std::memory_order_acquire);
     if (!already_exists ||
-        block->init_state.load(std::memory_order_acquire) == kIpcInitStateUninit)
+        cur_state == kIpcInitStateUninit ||
+        (abandoned_init && cur_state != kIpcInitStateReady))
     {
         std::memset(mapped, 0, sizeof(SharedMemoryBlock));
         block->init_state.store(kIpcInitStateInitializing, std::memory_order_relaxed);
