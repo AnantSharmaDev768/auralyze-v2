@@ -75,6 +75,20 @@ Measured on `Intel(R) Core(TM) i5-7300HQ CPU @ 2.50GHz`, Windows x64 (`win-msvc-
 | Signal Integrity (Sine Fidelity) | — | **-153.04 dB THD+N** | 64-bit internal DSP pipeline (prior to float32 / 24-bit DAC quantization) |
 | Automated Test Suite (`ctest`) | — | **63 / 63 Passing** | Math, zero-alloc trap, C11 ABI, PDC, CLI, CLAP, Studio & IPC stress |
 
+### 2-Hour Hardware Soak Test Results
+
+Measured live with `auralyze_bridge.exe` (`v2.1.1`) routing `CABLE Output (VB-Audio Virtual Cable)` → `Speakers (Realtek High Definition Audio(SST))` at **48 kHz stereo / 20 ms period** (`960` frames/callback, logged every 10 s across `730` intervals to `soak_2h.csv`):
+
+| Metric | Measured Value | Notes |
+| --- | --- | --- |
+| Total Duration | **7,300 s (2h 01m 40s)** | Continuous real-time full-duplex WASAPI run (`730` intervals) |
+| Total Callbacks | **365,001** | Live IPC updates received (`control_seq = 8,126`) |
+| Total Capture / Render Frames | **350,400,960 / 350,400,960** | Exact end-of-run frame balance |
+| Final Clock Drift | **0 frames (0.000 ppm)** | Single mid-callback read snapshot at `t=7130s` showed `-960` frames (`-2.805 ppm`, 1 period) with `0` underruns/overruns |
+| Total Underruns / Overruns | **0 / 0** | Zero xruns across the entire 2-hour run |
+| Per-Interval `max_cb_us` | **292 µs (p50) / 1,049 µs (p95) / 3,040 µs (p99)** | Typical callback duration well under 1.5 ms |
+| Peak `max_cb_us` | **7,038 µs (7.04 ms)** | Occurred at `t=6370s` during concurrent 1080p60 software x264 OBS screen recording — well within the 20 ms period budget |
+
 ### DSP Modules
 1. **Cytomic 64-bit TPT State-Variable Filter (`TptSvf`)** — Topology-preserving linear trapezoidal integration in IEEE-754 double precision supporting Bell, Low/High Shelf, Low/High Pass, Notch, BandPass, and AllPass topologies, verified within `< 0.01 dB` of analytical RBJ transfer functions.
 2. **32-Band Stereo Parametric EQ (`ParametricEq`)** — Lock-free SPSC parameter updates, exponential frequency/Q/gain smoothing, zero-trig steady state, and click-free bypass crossfade (Headphone AutoEQ stage + Personal EQ stage).
