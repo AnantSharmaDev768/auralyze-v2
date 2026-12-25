@@ -143,6 +143,14 @@ target_compile_options(auralyze_studio
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic -Werror>
 )
 
+if(WIN32 AND MSVC)
+    target_link_options(auralyze_studio
+        PRIVATE
+            /SUBSYSTEM:WINDOWS
+            /ENTRY:mainCRTStartup
+    )
+endif()
+
 if(WIN32 AND AURALYZE_BUILD_BRIDGE AND TARGET auralyze_c)
     add_custom_command(TARGET auralyze_studio POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

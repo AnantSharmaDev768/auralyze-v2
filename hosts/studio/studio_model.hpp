@@ -115,6 +115,7 @@ public:
     [[nodiscard]] const EqBandConfig& personal_band(std::size_t band_idx) const noexcept;
     [[nodiscard]] std::size_t autoeq_band_count() const noexcept { return autoeq_preset_.band_count; }
     [[nodiscard]] double autoeq_preamp_db() const noexcept { return autoeq_preset_.preamp_db; }
+    [[nodiscard]] std::uint64_t eq_curve_version() const noexcept { return eq_curve_version_; }
     [[nodiscard]] const std::string& autoeq_status() const noexcept { return autoeq_status_; }
 
 private:
@@ -141,6 +142,7 @@ private:
 
     std::array<EqBandConfig, kPersonalBands> personal_bands_{};
     AutoEqPreset autoeq_preset_{};
+    std::uint64_t eq_curve_version_{1};
     std::string autoeq_status_{"No AutoEQ preset loaded"};
     std::string fallback_audio_status_{"Headless preview mode"};
 

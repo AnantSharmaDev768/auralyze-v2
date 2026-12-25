@@ -45,6 +45,7 @@ void StudioModel::init(double sample_rate, std::size_t num_channels) noexcept
     shutdown();
 
     sample_rate_ = (std::isfinite(sample_rate) && sample_rate > 0.0) ? sample_rate : 48000.0;
+    ++eq_curve_version_;
     num_channels_ = std::clamp<std::size_t>(num_channels, 1, kMaxEngineChannels);
 
     if (!engine_)
@@ -303,6 +304,7 @@ void StudioModel::set_limiter_params(double ceiling_db, double release_ms) noexc
 void StudioModel::set_personal_preamp_db(double preamp_db) noexcept
 {
     personal_preamp_db_ = std::isfinite(preamp_db) ? std::clamp(preamp_db, -24.0, 24.0) : 0.0;
+    ++eq_curve_version_;
     if (engine_)
     {
         (void)engine_->personal_eq().set_preamp_db(personal_preamp_db_);
@@ -331,6 +333,7 @@ void StudioModel::set_personal_band(std::size_t band_idx,
     cfg.params.gain_db = std::isfinite(gain_db) ? std::clamp(gain_db, -24.0, 24.0) : 0.0;
 
     personal_bands_[band_idx] = cfg;
+    ++eq_curve_version_;
     if (engine_)
     {
         (void)engine_->personal_eq().set_band(band_idx, cfg);
@@ -353,6 +356,7 @@ bool StudioModel::load_autoeq_from_text(std::string_view autoeq_text) noexcept
     if (all_whitespace)
     {
         autoeq_preset_ = AutoEqPreset{};
+        ++eq_curve_version_;
         bool applied = true;
         if (engine_)
         {
@@ -383,6 +387,7 @@ bool StudioModel::load_autoeq_from_text(std::string_view autoeq_text) noexcept
     }
 
     autoeq_preset_ = res.preset;
+    ++eq_curve_version_;
     bool applied = true;
     if (engine_)
     {
@@ -592,6 +597,7 @@ void StudioModel::apply_calibrated_profile() noexcept
         personal_bands_[i].params.gain_db = 0.0;
     }
     crossfeed_mode_ = prof.crossfeed_mode;
+    ++eq_curve_version_;
 
     if (engine_)
     {

@@ -82,7 +82,9 @@ void SpectrumAnalyzer::reset() noexcept
     ring_.fill(0.0f);
     ring_pos_ = 0;
     bin_db_.fill(kMinDb);
+    ++spectrum_version_;
     has_spectrum_ = false;
+    all_at_floor_ = true;
 }
 
 void SpectrumAnalyzer::push_sample(float mono) noexcept
@@ -105,12 +107,30 @@ void SpectrumAnalyzer::update_spectrum(double sample_rate) noexcept
 
     if (popped == 0)
     {
-        if (has_spectrum_)
+        if (has_spectrum_ && !all_at_floor_)
         {
+            bool still_active = false;
             for (float& db : bin_db_)
             {
-                db += kDecayCoeff * (kMinDb - db);
+                if (db > kMinDb + 0.05f)
+                {
+                    db += kDecayCoeff * (kMinDb - db);
+                    if (db > kMinDb + 0.05f)
+                    {
+                        still_active = true;
+                    }
+                    else
+                    {
+                        db = kMinDb;
+                    }
+                }
+                else
+                {
+                    db = kMinDb;
+                }
             }
+            all_at_floor_ = !still_active;
+            ++spectrum_version_;
         }
         return;
     }
@@ -143,6 +163,8 @@ void SpectrumAnalyzer::update_spectrum(double sample_rate) noexcept
     }
 
     has_spectrum_ = true;
+    all_at_floor_ = false;
+    ++spectrum_version_;
 }
 
 double SpectrumAnalyzer::bin_freq_hz(std::size_t bin, double sample_rate) const noexcept

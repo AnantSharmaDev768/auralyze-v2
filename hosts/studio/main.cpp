@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace
 {
@@ -315,6 +316,9 @@ int main()
     std::array<double, kCurvePoints> curve_freqs{};
     std::array<double, kCurvePoints> curve_dbs{};
     std::array<float, kCurvePoints> spec_dbs{};
+    std::uint64_t cached_eq_version = 0;
+    std::uint64_t cached_spec_version = 0;
+    double cached_spec_sr = 0.0;
     for (std::size_t i = 0; i < kCurvePoints; ++i)
     {
         const double t = static_cast<double>(i) / static_cast<double>(kCurvePoints - 1);
@@ -339,12 +343,24 @@ int main()
     glfwSetWindowUserPointer(window, &drop_ctx);
     glfwSetDropCallback(window, glfw_drop_callback);
 
+    constexpr auto kTargetFrameDuration = std::chrono::microseconds(16667); // ~60 FPS
+
     while (!glfwWindowShouldClose(window))
     {
+        const auto frame_start = std::chrono::steady_clock::now();
+
+        if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0)
+        {
+            // Minimized: sleep in OS event wait (~10 Hz) instead of burning CPU.
+            glfwWaitEventsTimeout(0.1);
+            continue;
+        }
+
         glfwPollEvents();
 
+        const double spec_sr = model.spectrum_sample_rate();
         model.pump_bridge_spectrum();
-        model.spectrum_analyzer().update_spectrum(model.spectrum_sample_rate());
+        model.spectrum_analyzer().update_spectrum(spec_sr);
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
@@ -634,12 +650,21 @@ int main()
                     }
 
                     // Real-time FFT spectrum analyzer behind EQ curve (-90 dBFS .. 0 dBFS)
+                    const std::uint64_t cur_spec_ver = model.spectrum_analyzer().spectrum_version();
+                    if (cur_spec_ver != cached_spec_version || spec_sr != cached_spec_sr)
+                    {
+                        for (std::size_t i = 0; i < kCurvePoints; ++i)
+                        {
+                            spec_dbs[i] = model.spectrum_analyzer().sample_db_at_freq(
+                                curve_freqs[i], spec_sr);
+                        }
+                        cached_spec_version = cur_spec_ver;
+                        cached_spec_sr = spec_sr;
+                    }
                     std::array<ImVec2, kCurvePoints> spec_pts{};
                     const float plot_bottom = plot_y + plot_h;
                     for (std::size_t i = 0; i < kCurvePoints; ++i)
                     {
-                        spec_dbs[i] = model.spectrum_analyzer().sample_db_at_freq(
-                            curve_freqs[i], model.spectrum_sample_rate());
                         spec_pts[i] = ImVec2(freq_to_x(curve_freqs[i], plot_x, plot_w),
                                              spectrum_db_to_y(spec_dbs[i], plot_y, plot_h));
                     }
@@ -657,8 +682,13 @@ int main()
                                       ImDrawFlags_None,
                                       1.5f);
 
-                    // Combined EQ curve
-                    model.sample_combined_eq_curve(curve_freqs, curve_dbs);
+                    // Combined EQ curve (cached; recomputed only when EQ/AutoEQ parameters change)
+                    const std::uint64_t cur_eq_ver = model.eq_curve_version();
+                    if (cur_eq_ver != cached_eq_version)
+                    {
+                        model.sample_combined_eq_curve(curve_freqs, curve_dbs);
+                        cached_eq_version = cur_eq_ver;
+                    }
                     std::array<ImVec2, kCurvePoints> poly_pts{};
                     for (std::size_t i = 0; i < kCurvePoints; ++i)
                     {
@@ -1030,6 +1060,13 @@ int main()
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
         glfwSwapBuffers(window);
+
+        // Software 60 FPS cap in case GPU driver / DWM bypasses glfwSwapInterval(1).
+        const auto frame_elapsed = std::chrono::steady_clock::now() - frame_start;
+        if (frame_elapsed < kTargetFrameDuration)
+        {
+            std::this_thread::sleep_for(kTargetFrameDuration - frame_elapsed);
+        }
     }
 
     model.shutdown();

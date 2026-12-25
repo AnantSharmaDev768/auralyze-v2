@@ -5,6 +5,7 @@
 #include <array>
 #include <complex>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 
 namespace auralyze::studio
@@ -33,6 +34,11 @@ public:
         return bin_db_;
     }
 
+    [[nodiscard]] std::uint64_t spectrum_version() const noexcept
+    {
+        return spectrum_version_;
+    }
+
     [[nodiscard]] double bin_freq_hz(std::size_t bin, double sample_rate) const noexcept;
     [[nodiscard]] float sample_db_at_freq(double freq_hz, double sample_rate) const noexcept;
 
@@ -44,7 +50,9 @@ private:
     double window_norm_{1.0};
     std::array<std::complex<double>, kFftSize> fft_buf_{};
     std::array<float, kNumBins> bin_db_{};
+    std::uint64_t spectrum_version_{1};
     bool has_spectrum_{false};
+    bool all_at_floor_{true};
 };
 
 } // namespace auralyze::studio
