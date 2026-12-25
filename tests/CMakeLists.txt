@@ -9,6 +9,12 @@ add_executable(auralyze_tests
     test_limiter.cpp
     test_engine.cpp
     test_personal_calibrator.cpp
+    test_ipc_primitives.cpp
+)
+
+target_include_directories(auralyze_tests
+    PRIVATE
+        ${CMAKE_SOURCE_DIR}/hosts/bridge
 )
 
 target_link_libraries(auralyze_tests

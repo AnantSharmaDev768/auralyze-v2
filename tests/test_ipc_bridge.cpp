@@ -46,14 +46,18 @@ void fill_deterministic_payload(auralyze::ipc::ControlPayload& tx, std::uint64_t
         tx.personal_bands[b].gain_db = -12.0 + 0.1 * static_cast<double>((seq + b * 7u) % 240u);
     }
 
-    const int len = std::snprintf(
-        tx.autoeq_text,
-        sizeof(tx.autoeq_text),
-        "Preamp: -1.0 dB\nFilter 1: ON PK Fc %.1f Hz Gain %.1f dB Q 1.00 # seq=%llu\n",
-        100.0 + static_cast<double>(seq % 1000u),
-        -3.0 + 0.05 * static_cast<double>(seq % 120u),
-        static_cast<unsigned long long>(seq));
-    tx.autoeq_text_len = (len > 0) ? static_cast<std::uint32_t>(len) : 0u;
+    const int dummy_len = static_cast<int>(seq % 10u);
+    tx.autoeq_preamp_db = -3.0 + 0.02 * static_cast<double>(seq % 150u);
+    tx.autoeq_band_count = static_cast<std::uint32_t>(1u + dummy_len);
+    for (std::size_t b = 0; b < tx.autoeq_band_count; ++b)
+    {
+        tx.autoeq_bands[b].enabled = 1u;
+        tx.autoeq_bands[b].filter_type = static_cast<std::uint8_t>(1u + ((seq + b) % 3u));
+        tx.autoeq_bands[b].freq_hz = 60.0 * static_cast<double>(b + 1) +
+                                     static_cast<double>(seq % 200u);
+        tx.autoeq_bands[b].q = 0.71 + 0.05 * static_cast<double>(b);
+        tx.autoeq_bands[b].gain_db = -6.0 + 0.25 * static_cast<double>((seq + b) % 48u);
+    }
 }
 
 void verify_deterministic_payload(const auralyze::ipc::ControlPayload& rx)
@@ -78,8 +82,16 @@ void verify_deterministic_payload(const auralyze::ipc::ControlPayload& rx)
         ASSERT_DOUBLE_EQ(rx.personal_bands[b].gain_db, expected.personal_bands[b].gain_db);
     }
 
-    ASSERT_EQ(rx.autoeq_text_len, expected.autoeq_text_len);
-    ASSERT_STREQ(rx.autoeq_text, expected.autoeq_text);
+    ASSERT_DOUBLE_EQ(rx.autoeq_preamp_db, expected.autoeq_preamp_db);
+    ASSERT_EQ(rx.autoeq_band_count, expected.autoeq_band_count);
+    for (std::size_t b = 0; b < rx.autoeq_band_count; ++b)
+    {
+        ASSERT_EQ(rx.autoeq_bands[b].enabled, expected.autoeq_bands[b].enabled);
+        ASSERT_EQ(rx.autoeq_bands[b].filter_type, expected.autoeq_bands[b].filter_type);
+        ASSERT_DOUBLE_EQ(rx.autoeq_bands[b].freq_hz, expected.autoeq_bands[b].freq_hz);
+        ASSERT_DOUBLE_EQ(rx.autoeq_bands[b].q, expected.autoeq_bands[b].q);
+        ASSERT_DOUBLE_EQ(rx.autoeq_bands[b].gain_db, expected.autoeq_bands[b].gain_db);
+    }
 }
 
 } // namespace
@@ -87,11 +99,13 @@ void verify_deterministic_payload(const auralyze::ipc::ControlPayload& rx)
 TEST(IpcBridgeTest, SharedControlChannelTripleBufferRoundTripAndTelemetry)
 {
     const std::string shm_name = make_unique_shm_name("RoundTrip");
+    const std::string mutex_name = make_unique_shm_name("RoundTripMutex");
 
     auralyze::ipc::SharedControlChannel studio;
     auralyze::ipc::SharedControlChannel bridge;
     ASSERT_TRUE(studio.open_or_create(shm_name.c_str()));
     ASSERT_TRUE(bridge.open_or_create(shm_name.c_str()));
+    ASSERT_TRUE(studio.acquire_writer_lock(mutex_name.c_str()));
     EXPECT_TRUE(studio.is_open());
     EXPECT_TRUE(bridge.is_open());
 
@@ -124,11 +138,13 @@ TEST(IpcBridgeTest, SharedControlChannelTripleBufferRoundTripAndTelemetry)
     tx.personal_bands[1].q = 1.25;
     tx.personal_bands[1].gain_db = -1.5;
 
-    constexpr const char kAutoEq[] =
-        "Preamp: -2.0 dB\n"
-        "Filter 1: ON PK Fc 120 Hz Gain 2.0 dB Q 0.80\n";
-    tx.autoeq_text_len = static_cast<std::uint32_t>(sizeof(kAutoEq) - 1);
-    std::memcpy(tx.autoeq_text, kAutoEq, sizeof(kAutoEq));
+    tx.autoeq_preamp_db = -2.0;
+    tx.autoeq_band_count = 1;
+    tx.autoeq_bands[0].enabled = 1;
+    tx.autoeq_bands[0].filter_type = static_cast<std::uint8_t>(AURALYZE_FILTER_BELL);
+    tx.autoeq_bands[0].freq_hz = 120.0;
+    tx.autoeq_bands[0].q = 0.80;
+    tx.autoeq_bands[0].gain_db = 2.0;
 
     studio.publish_control(tx);
 
@@ -144,15 +160,16 @@ TEST(IpcBridgeTest, SharedControlChannelTripleBufferRoundTripAndTelemetry)
     EXPECT_EQ(rx.personal_bands[0].enabled, 1u);
     EXPECT_DOUBLE_EQ(rx.personal_bands[0].freq_hz, 85.0);
     EXPECT_DOUBLE_EQ(rx.personal_bands[1].gain_db, -1.5);
-    EXPECT_EQ(rx.autoeq_text_len, tx.autoeq_text_len);
-    EXPECT_STREQ(rx.autoeq_text, kAutoEq);
+    EXPECT_DOUBLE_EQ(rx.autoeq_preamp_db, -2.0);
+    EXPECT_EQ(rx.autoeq_band_count, 1u);
+    EXPECT_DOUBLE_EQ(rx.autoeq_bands[0].freq_hz, 120.0);
 
     // Polling again without a new publish returns false, while read_latest_control retains state
     EXPECT_FALSE(bridge.poll_control(rx));
     auralyze::ipc::ControlPayload latest_rx{};
     ASSERT_TRUE(bridge.read_latest_control(latest_rx));
     EXPECT_EQ(latest_rx.sequence, 42u);
-    EXPECT_STREQ(latest_rx.autoeq_text, kAutoEq);
+    EXPECT_EQ(latest_rx.autoeq_band_count, 1u);
 
     auralyze::ipc::TelemetrySnapshot snap_tx{};
     snap_tx.bridge_active = 1;
@@ -207,11 +224,13 @@ TEST(IpcBridgeTest, SyncPayloadIntoC11HandleProcessesAudioWithinCeiling)
     tx.personal_bands[0].q = 1.0;
     tx.personal_bands[0].gain_db = 2.0;
 
-    constexpr const char kAutoEq[] =
-        "Preamp: -1.5 dB\n"
-        "Filter 1: ON PK Fc 150 Hz Gain 1.5 dB Q 0.71\n";
-    tx.autoeq_text_len = static_cast<std::uint32_t>(sizeof(kAutoEq) - 1);
-    std::memcpy(tx.autoeq_text, kAutoEq, sizeof(kAutoEq));
+    tx.autoeq_preamp_db = -1.5;
+    tx.autoeq_band_count = 1;
+    tx.autoeq_bands[0].enabled = 1;
+    tx.autoeq_bands[0].filter_type = static_cast<std::uint8_t>(AURALYZE_FILTER_BELL);
+    tx.autoeq_bands[0].freq_hz = 150.0;
+    tx.autoeq_bands[0].q = 0.71;
+    tx.autoeq_bands[0].gain_db = 1.5;
 
     studio.publish_control(tx);
 
@@ -260,11 +279,13 @@ TEST(IpcBridgeTest, SyncPayloadIntoC11HandleProcessesAudioWithinCeiling)
 TEST(IpcBridgeTest, AudioRingStreamsMonoSamplesAcrossWrapAround)
 {
     const std::string shm_name = make_unique_shm_name("AudioRing");
+    const std::string mutex_name = make_unique_shm_name("AudioRingMutex");
 
     auralyze::ipc::SharedControlChannel bridge;
     auralyze::ipc::SharedControlChannel studio;
     ASSERT_TRUE(bridge.open_or_create(shm_name.c_str()));
     ASSERT_TRUE(studio.open_or_create(shm_name.c_str()));
+    ASSERT_TRUE(studio.acquire_writer_lock(mutex_name.c_str()));
 
     constexpr std::size_t kTotalSamples = 12000;
     constexpr std::size_t kChunkSize = 256;
@@ -280,21 +301,20 @@ TEST(IpcBridgeTest, AudioRingStreamsMonoSamplesAcrossWrapAround)
     std::vector<float> received;
     received.reserve(kTotalSamples);
     std::array<float, kChunkSize> read_buf{};
-    std::uint64_t read_pos = 0;
 
     std::size_t offset = 0;
     while (offset < kTotalSamples)
     {
         const std::size_t chunk = std::min(kChunkSize, kTotalSamples - offset);
-        bridge.publish_mono_audio(expected.data() + offset, chunk);
+        ASSERT_TRUE(bridge.publish_mono_audio(expected.data() + offset, chunk));
         offset += chunk;
 
-        const std::size_t n = studio.read_mono_audio(read_pos, read_buf.data(), read_buf.size());
+        const std::size_t n = studio.read_mono_audio(read_buf.data(), read_buf.size());
         ASSERT_EQ(n, chunk);
         received.insert(received.end(), read_buf.begin(), read_buf.begin() + static_cast<std::ptrdiff_t>(n));
     }
 
-    EXPECT_EQ(studio.read_mono_audio(read_pos, read_buf.data(), read_buf.size()), 0u);
+    EXPECT_EQ(studio.read_mono_audio(read_buf.data(), read_buf.size()), 0u);
     ASSERT_EQ(received.size(), expected.size());
     for (std::size_t i = 0; i < kTotalSamples; ++i)
     {
@@ -396,7 +416,11 @@ TEST(IpcBridgeTest, SanitizePayloadRejectsNanInfAndExtremeValues)
     p.personal_bands[2].q = 999.0;           // above 20.0
     p.personal_bands[2].gain_db = -999.0;    // below -24 dB
 
-    p.autoeq_text_len = 999999u;
+    p.autoeq_preamp_db = qnan;
+    p.autoeq_band_count = 999u;
+    p.autoeq_bands[0].freq_hz = pinf;
+    p.autoeq_bands[0].q = ninf;
+    p.autoeq_bands[0].gain_db = qnan;
 
     auralyze::ipc::sanitize_control_payload(p);
 
@@ -422,8 +446,11 @@ TEST(IpcBridgeTest, SanitizePayloadRejectsNanInfAndExtremeValues)
     EXPECT_DOUBLE_EQ(p.personal_bands[2].q, 20.0);
     EXPECT_DOUBLE_EQ(p.personal_bands[2].gain_db, -24.0);
 
-    EXPECT_EQ(p.autoeq_text_len, static_cast<std::uint32_t>(auralyze::ipc::kIpcMaxAutoEqBytes - 1));
-    EXPECT_EQ(p.autoeq_text[p.autoeq_text_len], '\0');
+    EXPECT_DOUBLE_EQ(p.autoeq_preamp_db, 0.0);
+    EXPECT_EQ(p.autoeq_band_count, static_cast<std::uint32_t>(auralyze::ipc::kIpcMaxAutoEqBands));
+    EXPECT_DOUBLE_EQ(p.autoeq_bands[0].freq_hz, 1000.0);
+    EXPECT_DOUBLE_EQ(p.autoeq_bands[0].q, 0.7071067811865476);
+    EXPECT_DOUBLE_EQ(p.autoeq_bands[0].gain_db, 0.0);
 
     // Finite extreme values for ceiling/release/preamp
     p.limiter_ceiling_db = 6.0;
@@ -504,4 +531,164 @@ TEST(IpcBridgeTest, SanitizeOutputClampsNanInfAndHardCeiling)
     EXPECT_FLOAT_EQ(bad[5], 0.3f);
 
     EXPECT_FALSE(auralyze::ipc::sanitize_output_block(nullptr, 4, 2));
+}
+
+// === Phase A Test-First Regression Tests ===
+
+TEST(IpcBridgeTest, NonWriterInstanceCannotConsumeTelemetryOrAudio)
+{
+    const std::string shm_name = make_unique_shm_name("SingleConsumer");
+    const std::string mutex_name = make_unique_shm_name("SingleConsumerMutex");
+
+    auralyze::ipc::SharedControlChannel bridge;
+    auralyze::ipc::SharedControlChannel writer_studio;
+    auralyze::ipc::SharedControlChannel readonly_studio;
+
+    ASSERT_TRUE(bridge.open_or_create(shm_name.c_str()));
+    ASSERT_TRUE(writer_studio.open_or_create(shm_name.c_str()));
+    ASSERT_TRUE(readonly_studio.open_or_create(shm_name.c_str()));
+
+    ASSERT_TRUE(writer_studio.acquire_writer_lock(mutex_name.c_str()));
+    bool ro_acquired = true;
+    std::thread t([&]() { ro_acquired = readonly_studio.acquire_writer_lock(mutex_name.c_str()); });
+    t.join();
+    ASSERT_FALSE(ro_acquired);
+
+    auralyze::ipc::TelemetrySnapshot snap{};
+    snap.bridge_active = 1;
+    snap.sample_rate = 48000;
+    snap.output_peak_dbfs = -3.0;
+    bridge.publish_telemetry(snap);
+
+    std::array<float, 64> tone{};
+    tone.fill(0.25f);
+    ASSERT_TRUE(bridge.publish_mono_audio(tone.data(), tone.size()));
+
+    // Non-writer Studio can check non-mutating live flag, but MUST NOT consume telemetry or audio ring
+    EXPECT_TRUE(readonly_studio.is_bridge_live());
+    auralyze::ipc::TelemetrySnapshot ro_snap{};
+    EXPECT_FALSE(readonly_studio.read_telemetry(ro_snap));
+
+    std::array<float, 64> ro_audio{};
+    EXPECT_EQ(readonly_studio.read_mono_audio(ro_audio.data(), ro_audio.size()), 0u);
+
+    // Writer Studio MUST still consume intact telemetry and audio
+    auralyze::ipc::TelemetrySnapshot wr_snap{};
+    ASSERT_TRUE(writer_studio.read_telemetry(wr_snap));
+    EXPECT_DOUBLE_EQ(wr_snap.output_peak_dbfs, -3.0);
+
+    std::array<float, 64> wr_audio{};
+    EXPECT_EQ(writer_studio.read_mono_audio(wr_audio.data(), wr_audio.size()), 64u);
+    EXPECT_FLOAT_EQ(wr_audio[0], 0.25f);
+}
+
+TEST(IpcBridgeTest, AudioRingDropsIncomingBlockWhenFullWithoutOverwritingUnread)
+{
+    const std::string shm_name = make_unique_shm_name("DropOnFull");
+    const std::string mutex_name = make_unique_shm_name("DropOnFullMutex");
+
+    auralyze::ipc::SharedControlChannel bridge;
+    auralyze::ipc::SharedControlChannel studio;
+    ASSERT_TRUE(bridge.open_or_create(shm_name.c_str()));
+    ASSERT_TRUE(studio.open_or_create(shm_name.c_str()));
+    ASSERT_TRUE(studio.acquire_writer_lock(mutex_name.c_str()));
+
+    std::vector<float> full_block(auralyze::ipc::kIpcAudioRingSize, 0.5f);
+    ASSERT_TRUE(bridge.publish_mono_audio(full_block.data(), full_block.size()));
+
+    // Ring is full: this block MUST be dropped, NOT overwrite unread 0.5f samples
+    std::array<float, 128> overflow_block{};
+    overflow_block.fill(-0.9f);
+    EXPECT_FALSE(bridge.publish_mono_audio(overflow_block.data(), overflow_block.size()));
+    EXPECT_EQ(bridge.dropped_audio_blocks(), 1u);
+
+    std::vector<float> out(auralyze::ipc::kIpcAudioRingSize, 0.0f);
+    const std::size_t n = studio.read_mono_audio(out.data(), out.size());
+    ASSERT_EQ(n, auralyze::ipc::kIpcAudioRingSize);
+    EXPECT_FLOAT_EQ(out[0], 0.5f) << "Unread sample was overwritten when ring was full!";
+    EXPECT_FLOAT_EQ(out.back(), 0.5f) << "Unread tail sample was overwritten!";
+}
+
+TEST(IpcBridgeTest, TripleBufferCrashBetweenExchangeAndIndexStoreNeverAliases)
+{
+    auralyze::ipc::TripleBuffer<std::uint64_t> tb{};
+    tb.init();
+
+    // Atomic publish updates (ready, dirty, writer) in a single instruction.
+    tb.publish(111u);
+
+    // Simulate writer reattaching immediately after crash (and even after consumer reads):
+    const std::uint32_t w_before = tb.recover_writer();
+    EXPECT_NE(w_before, tb.ready_slot());
+    EXPECT_NE(w_before, tb.reader_slot());
+
+    std::uint64_t rx = 0;
+    ASSERT_TRUE(tb.consume(rx));
+    EXPECT_EQ(rx, 111u);
+
+    const std::uint32_t w_after = tb.recover_writer();
+    EXPECT_NE(w_after, tb.ready_slot());
+    EXPECT_NE(w_after, tb.reader_slot());
+}
+
+TEST(IpcBridgeTest, AutoEqLoadThenClearResetsToFlatUnityResponse)
+{
+    AuralyzeHandle* handle = auralyze_create();
+    ASSERT_NE(handle, nullptr);
+    ASSERT_EQ(auralyze_prepare(handle, 48000.0, 2, 0.0), AURALYZE_OK);
+
+    // Load a strong AutoEQ boost/preamp via POD payload (zero string parsing).
+    auralyze::ipc::ControlPayload loaded{};
+    loaded.autoeq_preamp_db = -3.0;
+    loaded.autoeq_band_count = 1;
+    loaded.autoeq_bands[0].enabled = 1;
+    loaded.autoeq_bands[0].filter_type = static_cast<std::uint8_t>(AURALYZE_FILTER_BELL);
+    loaded.autoeq_bands[0].freq_hz = 1000.0;
+    loaded.autoeq_bands[0].q = 1.0;
+    loaded.autoeq_bands[0].gain_db = 9.0; // Net +6 dB @ 1 kHz
+    loaded.limiter_ceiling_db = -0.1;
+    loaded.limiter_release_ms = 50.0;
+
+    auralyze::ipc::apply_payload_to_c_handle(handle, loaded, true, true);
+
+    constexpr double kSr = 48000.0;
+    constexpr double kTwoPi = 6.28318530717958647692;
+    constexpr float kInAmp = 0.1f; // -20 dBFS, well below limiter ceiling
+    auto measure_1k_gain_db = [&]() -> double {
+        constexpr std::size_t kFrames = 4800; // 100 ms
+        std::vector<float> buf(kFrames * 2, 0.0f);
+        for (std::size_t n = 0; n < kFrames; ++n)
+        {
+            const float s = kInAmp * static_cast<float>(std::sin(kTwoPi * 1000.0 * static_cast<double>(n) / kSr));
+            buf[n * 2 + 0] = s;
+            buf[n * 2 + 1] = s;
+        }
+        EXPECT_EQ(auralyze_process_f32_interleaved(handle, buf.data(), 2, kFrames), AURALYZE_OK);
+        double peak = 0.0;
+        for (std::size_t n = kFrames / 2; n < kFrames; ++n)
+        {
+            peak = std::max(peak, static_cast<double>(std::fabs(buf[n * 2])));
+        }
+        return 20.0 * std::log10(peak / static_cast<double>(kInAmp));
+    };
+
+    const double boosted_db = measure_1k_gain_db();
+    EXPECT_NEAR(boosted_db, 6.0, 0.2);
+
+    // Clear AutoEQ (0 bands, 0.0 dB preamp) -> must reset to flat unity response.
+    auralyze::ipc::ControlPayload cleared = loaded;
+    cleared.autoeq_preamp_db = 0.0;
+    cleared.autoeq_band_count = 0;
+    std::memset(cleared.autoeq_bands, 0, sizeof(cleared.autoeq_bands));
+
+    ASSERT_NE(auralyze::ipc::compute_autoeq_hash(cleared),
+              auralyze::ipc::compute_autoeq_hash(loaded));
+
+    auralyze::ipc::apply_payload_to_c_handle(handle, cleared, true, true);
+    ASSERT_EQ(auralyze_reset(handle), AURALYZE_OK);
+
+    const double flat_db = measure_1k_gain_db();
+    EXPECT_NEAR(flat_db, 0.0, 0.05);
+
+    auralyze_destroy(handle);
 }

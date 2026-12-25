@@ -22,7 +22,10 @@ TEST(StudioModelTest, InitializesLoadsAutoEqAndSamplesAccurateCombinedCurve)
     EXPECT_TRUE(std::isfinite(initial_tel.input_peak_dbfs));
     EXPECT_TRUE(std::isfinite(initial_tel.output_peak_dbfs));
 
-    EXPECT_FALSE(model.load_autoeq_from_text(""));
+    // Empty AutoEQ text clears to 0 active bands (flat unity).
+    EXPECT_TRUE(model.load_autoeq_from_text(""));
+    EXPECT_EQ(model.autoeq_band_count(), 0u);
+    EXPECT_DOUBLE_EQ(model.autoeq_preamp_db(), 0.0);
 
     const std::string autoeq_txt =
         "Preamp: -4.0 dB\n"
@@ -30,6 +33,14 @@ TEST(StudioModelTest, InitializesLoadsAutoEqAndSamplesAccurateCombinedCurve)
     ASSERT_TRUE(model.load_autoeq_from_text(autoeq_txt));
     EXPECT_EQ(model.autoeq_band_count(), 1u);
     EXPECT_DOUBLE_EQ(model.autoeq_preamp_db(), -4.0);
+
+    // Clearing again resets back to 0 active bands and 0.0 dB preamp.
+    EXPECT_TRUE(model.load_autoeq_from_text("   \n\t "));
+    EXPECT_EQ(model.autoeq_band_count(), 0u);
+    EXPECT_DOUBLE_EQ(model.autoeq_preamp_db(), 0.0);
+
+    // Re-load for combined curve verification below.
+    ASSERT_TRUE(model.load_autoeq_from_text(autoeq_txt));
 
     model.set_personal_band(3, true, auralyze::FilterType::Bell, 1000.0, 2.0, 8.0);
 

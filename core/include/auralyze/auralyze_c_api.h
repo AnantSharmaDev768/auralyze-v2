@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AURALYZE_C_ABI_VERSION 0x00020100u
+#define AURALYZE_C_ABI_VERSION 0x00020102u
 
 #if defined(_WIN32) || defined(__CYGWIN__)
     #if defined(AURALYZE_C_BUILD_SHARED)
@@ -107,6 +107,15 @@ AURALYZE_C_API size_t auralyze_latency_samples(const AuralyzeHandle* handle) AUR
 AURALYZE_C_API AuralyzeStatus auralyze_load_headphone_autoeq(AuralyzeHandle* handle,
                                                              const char* autoeq_text,
                                                              bool immediate) AURALYZE_NOEXCEPT;
+AURALYZE_C_API AuralyzeStatus auralyze_set_headphone_preamp_db(AuralyzeHandle* handle,
+                                                               double preamp_db,
+                                                               bool immediate) AURALYZE_NOEXCEPT;
+AURALYZE_C_API AuralyzeStatus auralyze_set_headphone_band(AuralyzeHandle* handle,
+                                                          size_t band_index,
+                                                          const AuralyzeBandParams* params,
+                                                          bool immediate) AURALYZE_NOEXCEPT;
+AURALYZE_C_API AuralyzeStatus auralyze_clear_headphone_eq(AuralyzeHandle* handle,
+                                                          bool immediate) AURALYZE_NOEXCEPT;
 AURALYZE_C_API AuralyzeStatus auralyze_set_personal_band(AuralyzeHandle* handle,
                                                          size_t band_index,
                                                          const AuralyzeBandParams* params,

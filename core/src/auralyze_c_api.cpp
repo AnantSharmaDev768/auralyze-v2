@@ -210,6 +210,104 @@ AuralyzeStatus auralyze_load_headphone_autoeq(AuralyzeHandle* handle,
     }
 }
 
+AuralyzeStatus auralyze_set_headphone_preamp_db(AuralyzeHandle* handle,
+                                                double preamp_db,
+                                                bool immediate) noexcept
+{
+    if (handle == nullptr)
+    {
+        return AURALYZE_ERR_NULL_ARG;
+    }
+    if (!std::isfinite(preamp_db))
+    {
+        return AURALYZE_ERR_INVALID_ARG;
+    }
+
+    try
+    {
+        if (immediate)
+        {
+            handle->engine.headphone_eq().apply_preamp_db_immediate(preamp_db);
+            return AURALYZE_OK;
+        }
+        return handle->engine.headphone_eq().set_preamp_db(preamp_db)
+                   ? AURALYZE_OK
+                   : AURALYZE_ERR_QUEUE_FULL;
+    }
+    catch (...)
+    {
+        return AURALYZE_ERR_INTERNAL;
+    }
+}
+
+AuralyzeStatus auralyze_set_headphone_band(AuralyzeHandle* handle,
+                                           size_t band_index,
+                                           const AuralyzeBandParams* params,
+                                           bool immediate) noexcept
+{
+    if (handle == nullptr || params == nullptr)
+    {
+        return AURALYZE_ERR_NULL_ARG;
+    }
+    if (band_index >= auralyze::kMaxEqBands ||
+        !std::isfinite(params->freq_hz) || params->freq_hz <= 0.0 ||
+        !std::isfinite(params->q) || params->q <= 0.0 ||
+        !std::isfinite(params->gain_db))
+    {
+        return AURALYZE_ERR_INVALID_ARG;
+    }
+
+    auralyze::FilterType filter_type = auralyze::FilterType::Bell;
+    if (!map_filter_type(params->type, filter_type))
+    {
+        return AURALYZE_ERR_INVALID_ARG;
+    }
+
+    try
+    {
+        auralyze::EqBandConfig config{};
+        config.enabled = params->enabled;
+        config.params.type = filter_type;
+        config.params.freq_hz = params->freq_hz;
+        config.params.q = params->q;
+        config.params.gain_db = params->gain_db;
+
+        if (immediate)
+        {
+            handle->engine.headphone_eq().apply_band_immediate(band_index, config);
+            return AURALYZE_OK;
+        }
+        return handle->engine.headphone_eq().set_band(band_index, config)
+                   ? AURALYZE_OK
+                   : AURALYZE_ERR_QUEUE_FULL;
+    }
+    catch (...)
+    {
+        return AURALYZE_ERR_INTERNAL;
+    }
+}
+
+AuralyzeStatus auralyze_clear_headphone_eq(AuralyzeHandle* handle,
+                                           bool immediate) noexcept
+{
+    if (handle == nullptr)
+    {
+        return AURALYZE_ERR_NULL_ARG;
+    }
+
+    try
+    {
+        const auralyze::AutoEqPreset empty_preset{};
+        const bool ok =
+            auralyze::apply_autoeq_preset(handle->engine.headphone_eq(), empty_preset, immediate);
+        return ok ? AURALYZE_OK : AURALYZE_ERR_QUEUE_FULL;
+    }
+    catch (...)
+    {
+        return AURALYZE_ERR_INTERNAL;
+    }
+}
+
 AuralyzeStatus auralyze_set_personal_band(AuralyzeHandle* handle,
                                           size_t band_index,
                                           const AuralyzeBandParams* params,

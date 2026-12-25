@@ -75,7 +75,8 @@ struct BridgeAudioState
     auralyze::ipc::SharedControlChannel ipc{};
     auralyze::ipc::ControlPayload polled_payload{};
     std::uint64_t last_autoeq_hash{0};
-    std::uint32_t last_autoeq_len{0};
+    std::uint32_t last_autoeq_count{0};
+    bool has_applied_autoeq{false};
     std::uint32_t sample_rate{48000};
     std::uint32_t telemetry_frame_accum{0};
     std::uint32_t telemetry_interval_frames{960}; // ~20 ms at 48 kHz
@@ -185,10 +186,11 @@ void duplex_audio_callback(ma_device* device,
         state->last_control_seq.store(next_seq, std::memory_order_relaxed);
 
         const std::uint64_t new_hash = auralyze::ipc::compute_autoeq_hash(state->polled_payload);
+        const std::uint32_t new_count = state->polled_payload.autoeq_band_count;
         const bool apply_autoeq =
-            (state->polled_payload.autoeq_text_len > 0) &&
-            (new_hash != state->last_autoeq_hash ||
-             state->polled_payload.autoeq_text_len != state->last_autoeq_len);
+            !state->has_applied_autoeq ||
+            new_hash != state->last_autoeq_hash ||
+            new_count != state->last_autoeq_count;
 
         auralyze::ipc::apply_payload_to_c_handle(
             state->handle, state->polled_payload, apply_autoeq, false);
@@ -196,7 +198,8 @@ void duplex_audio_callback(ma_device* device,
         if (apply_autoeq)
         {
             state->last_autoeq_hash = new_hash;
-            state->last_autoeq_len = state->polled_payload.autoeq_text_len;
+            state->last_autoeq_count = new_count;
+            state->has_applied_autoeq = true;
         }
     }
 
@@ -218,7 +221,7 @@ void duplex_audio_callback(ma_device* device,
             const std::size_t idx = static_cast<std::size_t>(i) * 2u;
             mono_chunk[i] = 0.5f * (src[idx] + src[idx + 1u]);
         }
-        state->ipc.publish_mono_audio(mono_chunk, static_cast<std::size_t>(chunk_frames));
+        (void)state->ipc.publish_mono_audio(mono_chunk, static_cast<std::size_t>(chunk_frames));
         offset += chunk_frames;
     }
 
@@ -408,11 +411,13 @@ int run_self_test()
     tx.personal_bands[0].q = 1.0;
     tx.personal_bands[0].gain_db = 2.0;
 
-    constexpr const char kAutoEq[] =
-        "Preamp: -1.5 dB\n"
-        "Filter 1: ON PK Fc 105 Hz Gain 1.5 dB Q 0.71\n";
-    tx.autoeq_text_len = static_cast<std::uint32_t>(sizeof(kAutoEq) - 1);
-    std::memcpy(tx.autoeq_text, kAutoEq, sizeof(kAutoEq));
+    tx.autoeq_preamp_db = -1.5;
+    tx.autoeq_band_count = 1;
+    tx.autoeq_bands[0].enabled = 1;
+    tx.autoeq_bands[0].filter_type = static_cast<std::uint8_t>(AURALYZE_FILTER_BELL);
+    tx.autoeq_bands[0].freq_hz = 105.0;
+    tx.autoeq_bands[0].q = 0.71;
+    tx.autoeq_bands[0].gain_db = 1.5;
 
     studio_side.publish_control(tx);
 
@@ -503,7 +508,8 @@ int run_self_test()
     bridge_side.publish_telemetry(snap_tx);
 
     auralyze::ipc::TelemetrySnapshot snap_rx{};
-    if (!studio_side.read_telemetry(snap_rx) || snap_rx.bridge_active != 1 ||
+    if (!studio_side.acquire_writer_lock("Local\\AuralyzeBridgeSelfTestWriter") ||
+        !studio_side.read_telemetry(snap_rx) || snap_rx.bridge_active != 1 ||
         !std::isfinite(snap_rx.output_peak_dbfs) || snap_rx.limiter_gr_db >= -1.0)
     {
         auralyze_destroy(handle);
@@ -529,7 +535,7 @@ void print_usage()
         "  auralyze_bridge --list\n"
         "  auralyze_bridge --self-test\n"
         "  auralyze_bridge --in <index|substring> --out <index|substring> "
-        "[--sr 48000] [--period-ms 10] [--ipc Local\\AuralyzeV2ControlV4] "
+        "[--sr 48000] [--period-ms 10] [--ipc Local\\AuralyzeV2ControlV5] "
         "[--soak] [--soak-interval 10] [--soak-log <filepath>]\n",
         auralyze_version_string());
 }
@@ -694,14 +700,11 @@ int main(int argc, char** argv)
         const std::uint64_t init_seq =
             (state.polled_payload.sequence != 0u) ? state.polled_payload.sequence : 1u;
         state.last_control_seq.store(init_seq, std::memory_order_relaxed);
-        const bool has_autoeq = state.polled_payload.autoeq_text_len > 0;
         auralyze::ipc::apply_payload_to_c_handle(
-            state.handle, state.polled_payload, has_autoeq, true);
-        if (has_autoeq)
-        {
-            state.last_autoeq_hash = auralyze::ipc::compute_autoeq_hash(state.polled_payload);
-            state.last_autoeq_len = state.polled_payload.autoeq_text_len;
-        }
+            state.handle, state.polled_payload, true, true);
+        state.last_autoeq_hash = auralyze::ipc::compute_autoeq_hash(state.polled_payload);
+        state.last_autoeq_count = state.polled_payload.autoeq_band_count;
+        state.has_applied_autoeq = true;
     }
 
     ma_device_config dev_cfg = ma_device_config_init(ma_device_type_duplex);

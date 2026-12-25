@@ -107,7 +107,6 @@ void StudioModel::init(double sample_rate, std::size_t num_channels) noexcept
     }
 
 #if defined(AURALYZE_HAS_IPC)
-    bridge_audio_read_pos_ = 0;
     if (ipc_channel_.open_or_create())
     {
         (void)ipc_channel_.acquire_writer_lock();
@@ -175,7 +174,6 @@ void StudioModel::shutdown() noexcept
 #if defined(AURALYZE_HAS_IPC)
     ipc_channel_.release_writer_lock();
     ipc_channel_.close();
-    bridge_audio_read_pos_ = 0;
 #endif
 }
 
@@ -342,12 +340,41 @@ void StudioModel::set_personal_band(std::size_t band_idx,
 
 bool StudioModel::load_autoeq_from_text(std::string_view autoeq_text) noexcept
 {
+    bool all_whitespace = true;
+    for (char ch : autoeq_text)
+    {
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+        {
+            all_whitespace = false;
+            break;
+        }
+    }
+
+    if (all_whitespace)
+    {
+        autoeq_preset_ = AutoEqPreset{};
+        bool applied = true;
+        if (engine_)
+        {
+            applied = apply_autoeq_preset(engine_->headphone_eq(), autoeq_preset_, false);
+        }
+        try
+        {
+            autoeq_status_ = "AutoEQ cleared (flat unity)";
+        }
+        catch (...)
+        {
+        }
+        publish_bridge_state();
+        return applied;
+    }
+
     const AutoEqParseResult res = parse_autoeq_text(autoeq_text);
     if (!res.ok)
     {
         try
         {
-            autoeq_status_ = "Invalid or empty AutoEQ text";
+            autoeq_status_ = "Invalid AutoEQ text";
         }
         catch (...)
         {
@@ -364,7 +391,6 @@ bool StudioModel::load_autoeq_from_text(std::string_view autoeq_text) noexcept
 
     try
     {
-        autoeq_raw_text_.assign(autoeq_text.data(), autoeq_text.size());
         char buf[128]{};
         std::snprintf(buf,
                       sizeof(buf),
@@ -610,7 +636,6 @@ void StudioModel::set_sync_to_bridge(bool enabled) noexcept
 #if defined(AURALYZE_HAS_IPC)
     if (sync_to_bridge_)
     {
-        bridge_audio_read_pos_ = 0;
         if (!ipc_channel_.is_open())
         {
             (void)ipc_channel_.open_or_create();
@@ -627,12 +652,7 @@ void StudioModel::set_sync_to_bridge(bool enabled) noexcept
 bool StudioModel::bridge_active() const noexcept
 {
 #if defined(AURALYZE_HAS_IPC)
-    if (!ipc_channel_.is_open())
-    {
-        return false;
-    }
-    auralyze::ipc::TelemetrySnapshot snap{};
-    return ipc_channel_.read_telemetry(snap) && (snap.bridge_active != 0);
+    return ipc_channel_.is_bridge_live();
 #else
     return false;
 #endif
@@ -650,7 +670,8 @@ bool StudioModel::bridge_read_only() const noexcept
 EngineTelemetry StudioModel::active_telemetry() const noexcept
 {
 #if defined(AURALYZE_HAS_IPC)
-    if (sync_to_bridge_ && ipc_channel_.is_open())
+    // Single-consumer enforcement: only writer Studio calls read_telemetry().
+    if (sync_to_bridge_ && ipc_channel_.is_writer() && ipc_channel_.is_bridge_live())
     {
         auralyze::ipc::TelemetrySnapshot snap{};
         if (ipc_channel_.read_telemetry(snap) && snap.bridge_active != 0)
@@ -672,7 +693,8 @@ EngineTelemetry StudioModel::active_telemetry() const noexcept
 void StudioModel::pump_bridge_spectrum() noexcept
 {
 #if defined(AURALYZE_HAS_IPC)
-    if (!sync_to_bridge_ || !bridge_active())
+    // Single-consumer enforcement: only writer Studio consumes SPSC audio ring.
+    if (!sync_to_bridge_ || !ipc_channel_.is_writer() || !bridge_active())
     {
         return;
     }
@@ -680,7 +702,6 @@ void StudioModel::pump_bridge_spectrum() noexcept
     while (true)
     {
         const std::size_t n = ipc_channel_.read_mono_audio(
-            bridge_audio_read_pos_,
             bridge_audio_scratch_.data(),
             bridge_audio_scratch_.size());
         if (n == 0)
@@ -702,7 +723,7 @@ void StudioModel::pump_bridge_spectrum() noexcept
 double StudioModel::spectrum_sample_rate() const noexcept
 {
 #if defined(AURALYZE_HAS_IPC)
-    if (sync_to_bridge_ && ipc_channel_.is_open())
+    if (sync_to_bridge_ && ipc_channel_.is_writer() && ipc_channel_.is_bridge_live())
     {
         auralyze::ipc::TelemetrySnapshot snap{};
         if (ipc_channel_.read_telemetry(snap) && snap.bridge_active != 0 && snap.sample_rate > 0)
@@ -750,13 +771,18 @@ void StudioModel::publish_bridge_state() noexcept
         payload.personal_bands[i].gain_db = personal_bands_[i].params.gain_db;
     }
 
-    if (!autoeq_raw_text_.empty())
+    payload.autoeq_preamp_db = autoeq_preset_.preamp_db;
+    const std::size_t autoeq_count =
+        std::min<std::size_t>(autoeq_preset_.band_count, auralyze::ipc::kIpcMaxAutoEqBands);
+    payload.autoeq_band_count = static_cast<std::uint32_t>(autoeq_count);
+    for (std::size_t i = 0; i < autoeq_count; ++i)
     {
-        const std::size_t copy_len =
-            std::min(autoeq_raw_text_.size(), auralyze::ipc::kIpcMaxAutoEqBytes - 1);
-        std::memcpy(payload.autoeq_text, autoeq_raw_text_.data(), copy_len);
-        payload.autoeq_text[copy_len] = '\0';
-        payload.autoeq_text_len = static_cast<std::uint32_t>(copy_len);
+        payload.autoeq_bands[i].enabled = autoeq_preset_.bands[i].enabled ? 1u : 0u;
+        payload.autoeq_bands[i].filter_type =
+            static_cast<std::uint8_t>(autoeq_preset_.bands[i].params.type);
+        payload.autoeq_bands[i].freq_hz = autoeq_preset_.bands[i].params.freq_hz;
+        payload.autoeq_bands[i].q = autoeq_preset_.bands[i].params.q;
+        payload.autoeq_bands[i].gain_db = autoeq_preset_.bands[i].params.gain_db;
     }
 
     ipc_channel_.publish_control(payload);
