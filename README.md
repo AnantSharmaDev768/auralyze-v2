@@ -87,13 +87,12 @@ Measured on `Intel(R) Core(TM) i5-7300HQ CPU @ 2.50GHz`, Windows x64 (`block=128
 ### Native Windows WASAPI Duplex Bridge & 2-Hour Hardware Soak
 Measured with `auralyze_bridge.exe` (`v2.1.2`) routing `CABLE Output (VB-Audio Virtual Cable)` → `Speakers (Realtek High Definition Audio(SST))` at **48 kHz stereo `float32`**, **40 ms buffers** (`1,920` frames), **10 ms native engine period**, registered under **MMCSS `"Pro Audio"`**:
 
-- **Duration & Continuity:** `7,260 s` (`2.017 hr`), `726` consecutive `10 s` rows (`0` timestamp gaps, `0` `NaN`/`Inf` ppm), `726,002` capture callbacks / `726,005` render callbacks (`348.48M` frames).
-- **Fault Counters:** `cap_disc = 0`, `cap_silent = 0`, `ren_starve = 0`, `ring_overruns = 0`; `ring_underruns = 0` across the full 2-hour window (`t = 10..7250 s`, `2.014 hr`) with `1` single-period bridge ring underrun on the final row (`t = 7260 s`) at shutdown/tail.
-- **Callback Latency (vs `10,000 µs` native engine period):**
-  - `max_cap_us`: p50 **`33.0 µs`** / p95 **`113.5 µs`** / p99 **`171.8 µs`** / max **`255 µs`**
-  - `max_ren_us`: p50 **`144.0 µs`** / p95 **`339.0 µs`** / p99 **`573.2 µs`** (`474.4 µs` excl. `t = 10 s`) / max **`2,795 µs`**
-- **Independent `IAudioClock` Drift:** at `t = 7200 s`, `cap = +0.018 ppm`, `ren = +0.837 ppm`, `drift = -0.819 ppm` (steady-state `t >= 600 s` Realtek render median **`+0.853 ppm`**, range **`+0.559..+1.283 ppm`**).
-- **Live Hardware Fault-Injection Proof:** Verified both offline (`auralyze_bridge --self-test-faults`) and live on Windows WASAPI (`--fault-inject-stall-ms 250`): under a `250 ms` render stall, real hardware counters tripped non-zero (`ren_starve=1`, `ring_or=11`, `drift=+58037.08 ppm`) and recovered cleanly with zero cascading xruns.
+- **Duration & Continuity:** `7,260 s` (`2.017 hr`), `726` consecutive `10 s` rows (`0` timestamp gaps), `726,002` capture callbacks / `726,005` render callbacks (`348.48M` frames).
+- **Fault Counters:** `cap_disc = 0`, `cap_silent = 0`, `ren_starve = 0`, `ring_overruns = 0`, and `1` ring underrun at `t = 7260 s`.
+- **Callback Latency (percentiles of `10 s` interval maxima, vs `10,000 µs` native engine period):**
+  - `max_cap_us`: p50 **`33.0 µs`** / p95 **`113.5 µs`** / p99 **`171.8 µs`** / global max **`255 µs`**
+  - `max_ren_us`: p50 **`144.0 µs`** / p95 **`339.0 µs`** / p99 **`573.2 µs`** (`474.4 µs` excl. `t = 10 s`) / global max **`2,795 µs`** (true worst-case render callback across the run)
+- **Live Hardware Fault-Injection Proof:** Verified both offline (`auralyze_bridge --self-test-faults`) and live on Windows WASAPI (`--fault-inject-stall-ms 250`): under a `250 ms` render stall, real hardware counters tripped non-zero (`ren_starve=1`, `ring_or=11`).
 
 ### DSP Modules
 1. **Cytomic 64-bit TPT State-Variable Filter (`TptSvf`)** — Topology-preserving linear trapezoidal integration in IEEE-754 double precision supporting Bell, Low/High Shelf, Low/High Pass, Notch, BandPass, and AllPass topologies, verified within `< 0.01 dB` of analytical RBJ transfer functions.
@@ -108,6 +107,8 @@ Measured with `auralyze_bridge.exe` (`v2.1.2`) routing `CABLE Output (VB-Audio V
 ### Option A — Portable Windows x64 Release
 Download the latest prebuilt Windows x64 suite (Studio, Bridge, CLI, CLAP/VST3/Standalone plugins, and C11 OEM SDK) from:
 - **[GitHub Releases](https://github.com/AnantSharmaDev768/auralyze-v2/releases/latest)**
+
+> **Prerequisite:** The prebuilt Windows x64 binaries require the **Microsoft Visual C++ Redistributable (x64)**.
 
 Unzip and run `auralyze_studio.exe` for standalone playback, or follow the 4-step VB-Cable setup below to process all Windows desktop audio system-wide.
 
