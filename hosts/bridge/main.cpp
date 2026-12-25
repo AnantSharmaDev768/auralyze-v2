@@ -1,22 +1,7 @@
 #include "auralyze/auralyze_c_api.h"
 #include "shared_ipc.hpp"
-
-#ifdef _MSC_VER
-    #pragma warning(push, 0)
-#elif defined(__clang__) || defined(__GNUC__)
-    #pragma GCC diagnostic push
-    #pragma GCC diagnostic ignored "-Wall"
-    #pragma GCC diagnostic ignored "-Wextra"
-    #pragma GCC diagnostic ignored "-Wpedantic"
-#endif
-
-#include <miniaudio.h>
-
-#ifdef _MSC_VER
-    #pragma warning(pop)
-#elif defined(__clang__) || defined(__GNUC__)
-    #pragma GCC diagnostic pop
-#endif
+#include "soak_telemetry.hpp"
+#include "wasapi_duplex.hpp"
 
 #ifdef _WIN32
     #ifndef WIN32_LEAN_AND_MEAN
@@ -31,7 +16,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -42,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -81,21 +66,15 @@ struct BridgeAudioState
     std::uint32_t telemetry_frame_accum{0};
     std::uint32_t telemetry_interval_frames{960}; // ~20 ms at 48 kHz
 
-    std::atomic<std::uint64_t> callbacks_total{0};
-    std::atomic<std::uint64_t> capture_frames_total{0};
-    std::atomic<std::uint64_t> render_frames_total{0};
-    std::atomic<std::uint64_t> underrun_count{0};
-    std::atomic<std::uint64_t> overrun_count{0};
-    std::atomic<std::uint64_t> max_callback_us{0};
-    std::atomic<std::uint64_t> last_control_seq{0};
+    auralyze::bridge::SoakCounters counters{};
+    auralyze::ipc::TripleBuffer<auralyze::bridge::ClockSample> capture_clock_tb{};
+    auralyze::ipc::TripleBuffer<auralyze::bridge::ClockSample> render_clock_tb{};
 };
-
-static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 
 void publish_live_telemetry(BridgeAudioState& state, bool active) noexcept
 {
     auralyze::ipc::TelemetrySnapshot snap{};
-    snap.bridge_active = active ? 1 : 0;
+    snap.bridge_active = active ? 1u : 0u;
     snap.sample_rate = state.sample_rate;
 
     if (state.handle != nullptr)
@@ -115,62 +94,10 @@ void publish_live_telemetry(BridgeAudioState& state, bool active) noexcept
     state.ipc.publish_telemetry(snap);
 }
 
-void duplex_audio_callback(ma_device* device,
-                           void* output,
-                           const void* input,
-                           ma_uint32 frame_count)
+void render_dsp_callback(float* out_f32, std::size_t frame_count, void* user_data) noexcept
 {
-    const auto cb_start = std::chrono::steady_clock::now();
-    auto* state = static_cast<BridgeAudioState*>(device->pUserData);
-    auto* out_f32 = static_cast<float*>(output);
-    const auto* in_f32 = static_cast<const float*>(input);
-
-    if (out_f32 == nullptr || frame_count == 0)
-    {
-        return;
-    }
-
-    if (state != nullptr)
-    {
-        state->callbacks_total.fetch_add(1, std::memory_order_relaxed);
-        state->render_frames_total.fetch_add(frame_count, std::memory_order_relaxed);
-
-        bool capture_ok = (in_f32 != nullptr);
-        if (device->type == ma_device_type_duplex &&
-            device->duplexRB.rb.rb.subbufferSizeInBytes > 0)
-        {
-            const ma_uint32 avail_read = ma_pcm_rb_available_read(&device->duplexRB.rb);
-            const ma_uint32 avail_write = ma_pcm_rb_available_write(&device->duplexRB.rb);
-            if (avail_read < frame_count)
-            {
-                capture_ok = false;
-            }
-            if (avail_write == 0u)
-            {
-                state->overrun_count.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-        if (capture_ok)
-        {
-            state->capture_frames_total.fetch_add(frame_count, std::memory_order_relaxed);
-        }
-        else
-        {
-            state->underrun_count.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-
-    const std::size_t sample_count = static_cast<std::size_t>(frame_count) * 2u;
-    if (in_f32 != nullptr)
-    {
-        std::memcpy(out_f32, in_f32, sample_count * sizeof(float));
-    }
-    else
-    {
-        std::memset(out_f32, 0, sample_count * sizeof(float));
-    }
-
-    if (state == nullptr || state->handle == nullptr)
+    auto* state = static_cast<BridgeAudioState*>(user_data);
+    if (state == nullptr || state->handle == nullptr || out_f32 == nullptr || frame_count == 0u)
     {
         return;
     }
@@ -182,8 +109,8 @@ void duplex_audio_callback(ma_device* device,
         const std::uint64_t next_seq =
             (state->polled_payload.sequence != 0u)
                 ? state->polled_payload.sequence
-                : (state->last_control_seq.load(std::memory_order_relaxed) + 1u);
-        state->last_control_seq.store(next_seq, std::memory_order_relaxed);
+                : (state->counters.last_control_seq.load(std::memory_order_relaxed) + 1u);
+        state->counters.last_control_seq.store(next_seq, std::memory_order_relaxed);
 
         const std::uint64_t new_hash = auralyze::ipc::compute_autoeq_hash(state->polled_payload);
         const std::uint32_t new_count = state->polled_payload.autoeq_band_count;
@@ -205,177 +132,63 @@ void duplex_audio_callback(ma_device* device,
 
     (void)auralyze_process_f32_interleaved(state->handle, out_f32, 2, frame_count);
 
-    if (auralyze::ipc::sanitize_output_block(out_f32, static_cast<std::size_t>(frame_count), 2))
+    if (auralyze::ipc::sanitize_output_block(out_f32, frame_count, 2))
     {
         (void)auralyze_reset(state->handle);
     }
 
     float mono_chunk[256]{};
-    ma_uint32 offset = 0;
+    std::size_t offset = 0u;
     while (offset < frame_count)
     {
-        const ma_uint32 chunk_frames = std::min<ma_uint32>(frame_count - offset, 256u);
-        const float* src = out_f32 + static_cast<std::size_t>(offset) * 2u;
-        for (ma_uint32 i = 0; i < chunk_frames; ++i)
+        const std::size_t chunk_frames = std::min<std::size_t>(frame_count - offset, 256u);
+        const float* src = out_f32 + offset * 2u;
+        for (std::size_t i = 0; i < chunk_frames; ++i)
         {
-            const std::size_t idx = static_cast<std::size_t>(i) * 2u;
+            const std::size_t idx = i * 2u;
             mono_chunk[i] = 0.5f * (src[idx] + src[idx + 1u]);
         }
-        (void)state->ipc.publish_mono_audio(mono_chunk, static_cast<std::size_t>(chunk_frames));
+        (void)state->ipc.publish_mono_audio(mono_chunk, chunk_frames);
         offset += chunk_frames;
     }
 
-    state->telemetry_frame_accum += frame_count;
+    state->telemetry_frame_accum += static_cast<std::uint32_t>(frame_count);
     if (state->telemetry_frame_accum >= state->telemetry_interval_frames)
     {
-        state->telemetry_frame_accum = 0;
+        state->telemetry_frame_accum = 0u;
         publish_live_telemetry(*state, true);
     }
-
-    const auto cb_end = std::chrono::steady_clock::now();
-    const auto elapsed_us = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(cb_end - cb_start).count());
-    std::uint64_t prev_max = state->max_callback_us.load(std::memory_order_relaxed);
-    while (elapsed_us > prev_max &&
-           !state->max_callback_us.compare_exchange_weak(
-               prev_max, elapsed_us, std::memory_order_relaxed, std::memory_order_relaxed))
-    {
-    }
-}
-
-[[nodiscard]] bool is_all_digits(std::string_view sv) noexcept
-{
-    if (sv.empty())
-    {
-        return false;
-    }
-    for (char ch : sv)
-    {
-        if (ch < '0' || ch > '9')
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] bool contains_icase(std::string_view haystack, std::string_view needle) noexcept
-{
-    if (needle.empty())
-    {
-        return true;
-    }
-    if (needle.size() > haystack.size())
-    {
-        return false;
-    }
-
-    for (std::size_t i = 0; i <= haystack.size() - needle.size(); ++i)
-    {
-        bool match = true;
-        for (std::size_t j = 0; j < needle.size(); ++j)
-        {
-            const auto a = static_cast<unsigned char>(haystack[i + j]);
-            const auto b = static_cast<unsigned char>(needle[j]);
-            if (std::tolower(a) != std::tolower(b))
-            {
-                match = false;
-                break;
-            }
-        }
-        if (match)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-[[nodiscard]] bool resolve_device(const ma_device_info* infos,
-                                  ma_uint32 count,
-                                  std::string_view selector,
-                                  ma_device_id& out_id,
-                                  std::string& out_name)
-{
-    if (infos == nullptr || count == 0 || selector.empty())
-    {
-        return false;
-    }
-
-    if (is_all_digits(selector))
-    {
-        std::size_t idx = 0;
-        for (char ch : selector)
-        {
-            idx = idx * 10u + static_cast<std::size_t>(ch - '0');
-        }
-        if (idx < count)
-        {
-            out_id = infos[idx].id;
-            out_name = infos[idx].name;
-            return true;
-        }
-        return false;
-    }
-
-    for (ma_uint32 i = 0; i < count; ++i)
-    {
-        if (contains_icase(infos[i].name, selector))
-        {
-            out_id = infos[i].id;
-            out_name = infos[i].name;
-            return true;
-        }
-    }
-    return false;
 }
 
 int run_list_devices()
 {
-    ma_context ctx{};
-#ifdef _WIN32
-    const ma_backend backends[] = {ma_backend_wasapi};
-    if (ma_context_init(backends, 1, nullptr, &ctx) != MA_SUCCESS)
-#else
-    if (ma_context_init(nullptr, 0, nullptr, &ctx) != MA_SUCCESS)
-#endif
+    std::vector<auralyze::bridge::AudioDeviceInfo> capture_infos;
+    std::vector<auralyze::bridge::AudioDeviceInfo> playback_infos;
+    std::string err;
+    if (!auralyze::bridge::enumerate_wasapi_devices(capture_infos, playback_infos, err))
     {
-        std::fprintf(stderr, "Failed to initialize miniaudio context.\n");
-        return 1;
-    }
-
-    ma_device_info* playback_infos = nullptr;
-    ma_uint32 playback_count = 0;
-    ma_device_info* capture_infos = nullptr;
-    ma_uint32 capture_count = 0;
-
-    if (ma_context_get_devices(
-            &ctx, &playback_infos, &playback_count, &capture_infos, &capture_count) != MA_SUCCESS)
-    {
-        ma_context_uninit(&ctx);
-        std::fprintf(stderr, "Failed to enumerate audio devices.\n");
+        std::fprintf(stderr, "Failed to enumerate WASAPI devices: %s\n", err.c_str());
         return 1;
     }
 
     std::printf("WASAPI Capture Devices (--in):\n");
-    for (ma_uint32 i = 0; i < capture_count; ++i)
+    for (std::size_t i = 0; i < capture_infos.size(); ++i)
     {
-        std::printf("  [%u] %s%s\n",
+        std::printf("  [%zu] %s%s\n",
                     i,
-                    capture_infos[i].name,
-                    capture_infos[i].isDefault ? " (default)" : "");
+                    capture_infos[i].name.c_str(),
+                    capture_infos[i].is_default ? " (default)" : "");
     }
 
     std::printf("\nWASAPI Playback Devices (--out):\n");
-    for (ma_uint32 i = 0; i < playback_count; ++i)
+    for (std::size_t i = 0; i < playback_infos.size(); ++i)
     {
-        std::printf("  [%u] %s%s\n",
+        std::printf("  [%zu] %s%s\n",
                     i,
-                    playback_infos[i].name,
-                    playback_infos[i].isDefault ? " (default)" : "");
+                    playback_infos[i].name.c_str(),
+                    playback_infos[i].is_default ? " (default)" : "");
     }
 
-    ma_context_uninit(&ctx);
     return 0;
 }
 
@@ -527,16 +340,86 @@ int run_self_test()
     return 0;
 }
 
+int run_self_test_faults()
+{
+    auralyze::bridge::SoakCounters counters{};
+    auralyze::bridge::BridgePcmRing ring{};
+    ring.init(256u, 2u);
+
+    // 1. First-packet DATA_DISCONTINUITY must be ignored; post-startup must be counted.
+    auralyze::bridge::record_capture_packet(
+        counters, 480u, auralyze::bridge::kWasapiBufFlagDataDiscontinuity, true);
+    if (counters.capture_discontinuities.load() != 0u)
+    {
+        std::fprintf(stderr, "Fault self-test FAILED: first-packet discontinuity was not ignored.\n");
+        return 1;
+    }
+    auralyze::bridge::record_capture_packet(
+        counters, 480u, auralyze::bridge::kWasapiBufFlagDataDiscontinuity, false);
+    auralyze::bridge::record_capture_packet(
+        counters, 480u, auralyze::bridge::kWasapiBufFlagSilent, false);
+
+    // 2. Capture-to-render ring overrun.
+    std::vector<float> big(ring.capacity_frames() * 2u, 0.25f);
+    const std::size_t dropped_first = ring.push(big.data(), ring.capacity_frames());
+    const std::size_t dropped_over = ring.push(big.data(), 64u);
+    auralyze::bridge::record_capture_overrun(counters, dropped_first + dropped_over);
+
+    // 3. Drain ring, then force render ring underrun + hardware padding starvation.
+    std::vector<float> scratch(ring.capacity_frames() * 2u, 0.0f);
+    (void)ring.pop(scratch.data(), ring.capacity_frames());
+    const std::size_t missing = ring.pop(scratch.data(), 64u);
+    auralyze::bridge::record_render_tick(counters, 0u, true, missing);
+
+    // 4. Synthetic +50.0 ppm capture-vs-render clock drift over 10 s.
+    auralyze::bridge::ClockDriftEstimator est(auralyze::bridge::kDefaultWasapiQpcFreqHz, 0.5);
+    est.update_capture({0u, 48000u, 0u, 1u});
+    est.update_render({0u, 48000u, 0u, 1u});
+    est.update_capture({480024u, 48000u, 100000000u, 1u}); // +50.0 ppm
+    est.update_render({480000u, 48000u, 100000000u, 1u});  //   0.0 ppm
+    const auralyze::bridge::ClockDriftEstimate drift = est.compute();
+
+    const auto disc = counters.capture_discontinuities.load();
+    const auto silent = counters.capture_silent_packets.load();
+    const auto starve = counters.render_starvation_events.load();
+    const auto underrun = counters.bridge_ring_underruns.load();
+    const auto overrun = counters.bridge_ring_overruns.load();
+
+    std::printf(
+        "[FAULT-TEST] cap_disc=%llu cap_silent=%llu ren_starve=%llu "
+        "ring_underruns=%llu ring_overruns=%llu cap_ppm=%+.2f ren_ppm=%+.2f drift_ppm=%+.2f\n",
+        static_cast<unsigned long long>(disc),
+        static_cast<unsigned long long>(silent),
+        static_cast<unsigned long long>(starve),
+        static_cast<unsigned long long>(underrun),
+        static_cast<unsigned long long>(overrun),
+        drift.cap_ppm,
+        drift.ren_ppm,
+        drift.drift_ppm);
+
+    if (disc == 0u || silent == 0u || starve == 0u || underrun == 0u || overrun == 0u ||
+        !drift.valid || std::fabs(drift.drift_ppm - 50.0) > 0.1)
+    {
+        std::fprintf(stderr, "Fault self-test FAILED: one or more injected faults did not register.\n");
+        return 1;
+    }
+
+    std::printf("Bridge fault-injection self-test passed.\n");
+    return 0;
+}
+
 void print_usage()
 {
     std::printf(
-        "Auralyze v%s System-Wide WASAPI Bridge\n"
+        "Auralyze v%s Native WASAPI System-Wide Bridge\n"
         "Usage:\n"
         "  auralyze_bridge --list\n"
         "  auralyze_bridge --self-test\n"
+        "  auralyze_bridge --self-test-faults\n"
         "  auralyze_bridge --in <index|substring> --out <index|substring> "
-        "[--sr 48000] [--period-ms 10] [--ipc Local\\AuralyzeV2ControlV5] "
-        "[--soak] [--soak-interval 10] [--soak-log <filepath>]\n",
+        "[--sr 48000] [--period-ms 20] [--ipc Local\\AuralyzeV2ControlV5] "
+        "[--soak] [--soak-interval 10] [--soak-log <filepath>] "
+        "[--fault-inject-stall-ms <N>]\n",
         auralyze_version_string());
 }
 
@@ -546,13 +429,15 @@ int main(int argc, char** argv)
 {
     bool do_list = false;
     bool do_self_test = false;
+    bool do_self_test_faults = false;
     bool soak_enabled = false;
     std::uint32_t soak_interval_sec = 10;
     std::string soak_log_path;
     std::string in_selector;
     std::string out_selector;
     std::uint32_t sample_rate = 48000;
-    std::uint32_t period_ms = 10;
+    std::uint32_t period_ms = 20;
+    std::uint32_t fault_inject_stall_ms = 0;
     std::string ipc_name = auralyze::ipc::kDefaultSharedMemoryName;
 
     for (int i = 1; i < argc; ++i)
@@ -566,6 +451,10 @@ int main(int argc, char** argv)
         {
             do_self_test = true;
         }
+        else if (arg == "--self-test-faults")
+        {
+            do_self_test_faults = true;
+        }
         else if (arg == "--soak")
         {
             soak_enabled = true;
@@ -578,6 +467,11 @@ int main(int argc, char** argv)
         else if (arg == "--soak-log" && i + 1 < argc)
         {
             soak_log_path = argv[++i];
+        }
+        else if (arg == "--fault-inject-stall-ms" && i + 1 < argc)
+        {
+            const long v = std::strtol(argv[++i], nullptr, 10);
+            fault_inject_stall_ms = static_cast<std::uint32_t>(std::clamp(v, 0L, 5000L));
         }
         else if (arg == "--in" && i + 1 < argc)
         {
@@ -622,6 +516,10 @@ int main(int argc, char** argv)
     {
         return run_self_test();
     }
+    if (do_self_test_faults)
+    {
+        return run_self_test_faults();
+    }
 
     if (in_selector.empty() || out_selector.empty())
     {
@@ -629,63 +527,17 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    ma_context ctx{};
-#ifdef _WIN32
-    const ma_backend backends[] = {ma_backend_wasapi};
-    if (ma_context_init(backends, 1, nullptr, &ctx) != MA_SUCCESS)
-#else
-    if (ma_context_init(nullptr, 0, nullptr, &ctx) != MA_SUCCESS)
-#endif
-    {
-        std::fprintf(stderr, "Failed to initialize audio context.\n");
-        return 1;
-    }
-
-    ma_device_info* playback_infos = nullptr;
-    ma_uint32 playback_count = 0;
-    ma_device_info* capture_infos = nullptr;
-    ma_uint32 capture_count = 0;
-
-    if (ma_context_get_devices(
-            &ctx, &playback_infos, &playback_count, &capture_infos, &capture_count) != MA_SUCCESS)
-    {
-        ma_context_uninit(&ctx);
-        std::fprintf(stderr, "Failed to enumerate audio devices.\n");
-        return 1;
-    }
-
-    ma_device_id in_id{};
-    std::string in_name;
-    if (!resolve_device(capture_infos, capture_count, in_selector, in_id, in_name))
-    {
-        ma_context_uninit(&ctx);
-        std::fprintf(stderr,
-                     "Capture device '%s' not found. Run 'auralyze_bridge --list'.\n",
-                     in_selector.c_str());
-        return 1;
-    }
-
-    ma_device_id out_id{};
-    std::string out_name;
-    if (!resolve_device(playback_infos, playback_count, out_selector, out_id, out_name))
-    {
-        ma_context_uninit(&ctx);
-        std::fprintf(stderr,
-                     "Playback device '%s' not found. Run 'auralyze_bridge --list'.\n",
-                     out_selector.c_str());
-        return 1;
-    }
-
     BridgeAudioState state{};
     state.sample_rate = sample_rate;
     state.telemetry_interval_frames = std::max<std::uint32_t>(128u, sample_rate / 50u);
+    state.capture_clock_tb.init();
+    state.render_clock_tb.init();
 
     state.handle = auralyze_create();
     if (state.handle == nullptr ||
         auralyze_prepare(state.handle, static_cast<double>(sample_rate), 2, 1.5) != AURALYZE_OK)
     {
         auralyze_destroy(state.handle);
-        ma_context_uninit(&ctx);
         std::fprintf(stderr, "Failed to initialize Auralyze C engine.\n");
         return 1;
     }
@@ -699,39 +551,12 @@ int main(int argc, char** argv)
         auralyze::ipc::sanitize_control_payload(state.polled_payload);
         const std::uint64_t init_seq =
             (state.polled_payload.sequence != 0u) ? state.polled_payload.sequence : 1u;
-        state.last_control_seq.store(init_seq, std::memory_order_relaxed);
+        state.counters.last_control_seq.store(init_seq, std::memory_order_relaxed);
         auralyze::ipc::apply_payload_to_c_handle(
             state.handle, state.polled_payload, true, true);
         state.last_autoeq_hash = auralyze::ipc::compute_autoeq_hash(state.polled_payload);
         state.last_autoeq_count = state.polled_payload.autoeq_band_count;
         state.has_applied_autoeq = true;
-    }
-
-    ma_device_config dev_cfg = ma_device_config_init(ma_device_type_duplex);
-    dev_cfg.capture.pDeviceID = &in_id;
-    dev_cfg.capture.format = ma_format_f32;
-    dev_cfg.capture.channels = 2;
-    dev_cfg.capture.shareMode = ma_share_mode_shared;
-    dev_cfg.playback.pDeviceID = &out_id;
-    dev_cfg.playback.format = ma_format_f32;
-    dev_cfg.playback.channels = 2;
-    dev_cfg.playback.shareMode = ma_share_mode_shared;
-    dev_cfg.sampleRate = sample_rate;
-    dev_cfg.periodSizeInMilliseconds = period_ms;
-    dev_cfg.dataCallback = duplex_audio_callback;
-    dev_cfg.pUserData = &state;
-
-    ma_device device{};
-    if (ma_device_init(&ctx, &dev_cfg, &device) != MA_SUCCESS)
-    {
-        auralyze_destroy(state.handle);
-        ma_context_uninit(&ctx);
-        std::fprintf(stderr,
-                     "Failed to initialize duplex WASAPI stream (%s -> %s @ %u Hz).\n",
-                     in_name.c_str(),
-                     out_name.c_str(),
-                     sample_rate);
-        return 1;
     }
 
 #ifdef _WIN32
@@ -740,28 +565,60 @@ int main(int argc, char** argv)
     std::signal(SIGINT, signal_handler);
 #endif
 
-    publish_live_telemetry(state, true);
+    auralyze::bridge::WasapiDuplexConfig cfg{};
+    cfg.capture_selector = in_selector;
+    cfg.render_selector = out_selector;
+    cfg.sample_rate = sample_rate;
+    cfg.period_ms = period_ms;
+    cfg.fault_inject_stall_ms = fault_inject_stall_ms;
 
-    if (ma_device_start(&device) != MA_SUCCESS)
+    auralyze::bridge::WasapiDuplexEngine engine{};
+    std::string start_error;
+    if (!engine.start(cfg,
+                      render_dsp_callback,
+                      &state,
+                      &state.counters,
+                      &state.capture_clock_tb,
+                      &state.render_clock_tb,
+                      start_error))
     {
         publish_live_telemetry(state, false);
-        ma_device_uninit(&device);
         auralyze_destroy(state.handle);
-        ma_context_uninit(&ctx);
-        std::fprintf(stderr, "Failed to start duplex WASAPI stream.\n");
+        std::fprintf(stderr, "Failed to start native WASAPI duplex engine: %s\n", start_error.c_str());
         return 1;
     }
 
-    std::printf("Auralyze Bridge Active (Ctrl+C to stop):\n"
-                "  Input : %s\n"
-                "  Output: %s\n"
-                "  Format: %u Hz stereo, %u ms period\n"
-                "  IPC   : %s\n",
-                in_name.c_str(),
-                out_name.c_str(),
-                sample_rate,
-                period_ms,
-                ipc_name.c_str());
+    publish_live_telemetry(state, true);
+
+    const auralyze::bridge::WasapiNegotiatedFormat& fmt = engine.format();
+    std::printf(
+        "Auralyze Native WASAPI Bridge Active (MMCSS: Pro Audio, Ctrl+C to stop):\n"
+        "  Input          : %s\n"
+        "  Output         : %s\n"
+        "  Format         : %u Hz stereo float32 (requested period: %u ms)\n"
+        "  Capture Buffer : %u frames (%.2f ms) | default period: %.2f ms\n"
+        "  Render Buffer  : %u frames (%.2f ms) | default period: %.2f ms\n"
+        "  Bridge Ring    : %u frames | pre-roll: %u frames\n"
+        "  IPC            : %s\n",
+        fmt.capture_name.c_str(),
+        fmt.render_name.c_str(),
+        fmt.sample_rate,
+        fmt.requested_period_ms,
+        fmt.capture_buffer_frames,
+        (1000.0 * static_cast<double>(fmt.capture_buffer_frames)) / static_cast<double>(fmt.sample_rate),
+        fmt.capture_default_period_ms,
+        fmt.render_buffer_frames,
+        (1000.0 * static_cast<double>(fmt.render_buffer_frames)) / static_cast<double>(fmt.sample_rate),
+        fmt.render_default_period_ms,
+        fmt.bridge_ring_frames,
+        fmt.preroll_frames,
+        ipc_name.c_str());
+    if (fault_inject_stall_ms > 0u)
+    {
+        std::printf("  Fault Inject   : one-shot %u ms render stall armed (+2s)\n",
+                    fault_inject_stall_ms);
+    }
+    std::fflush(stdout);
 
     std::FILE* soak_csv = nullptr;
     if (soak_enabled && !soak_log_path.empty())
@@ -782,19 +639,34 @@ int main(int argc, char** argv)
         }
         else if (std::ftell(soak_csv) == 0)
         {
-            std::fprintf(soak_csv,
-                         "elapsed_s,callbacks,cap_frames,ren_frames,drift_frames,drift_ppm,"
-                         "underruns,overruns,max_cb_us,control_seq\n");
+            std::fprintf(
+                soak_csv,
+                "elapsed_s,cap_cb,ren_cb,cap_frames,ren_frames,cap_ppm,ren_ppm,drift_ppm,"
+                "cap_disc,cap_silent,ren_starve,ring_underruns,ring_overruns,"
+                "max_cap_us,max_ren_us,control_seq\n");
             std::fflush(soak_csv);
         }
     }
 
+    auralyze::bridge::ClockDriftEstimator drift_estimator(
+        auralyze::bridge::kDefaultWasapiQpcFreqHz, 0.5);
     const auto soak_start = std::chrono::steady_clock::now();
     auto next_soak_tick = soak_start + std::chrono::seconds(soak_interval_sec);
 
     while (!g_stop_requested.load(std::memory_order_acquire))
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        auralyze::bridge::ClockSample cs{};
+        if (state.capture_clock_tb.consume(cs))
+        {
+            drift_estimator.update_capture(cs);
+        }
+        auralyze::bridge::ClockSample rs{};
+        if (state.render_clock_tb.consume(rs))
+        {
+            drift_estimator.update_render(rs);
+        }
 
         if (soak_enabled)
         {
@@ -803,50 +675,77 @@ int main(int argc, char** argv)
             {
                 const auto elapsed_s = static_cast<unsigned long long>(
                     std::chrono::duration_cast<std::chrono::seconds>(now - soak_start).count());
-                const std::uint64_t cb = state.callbacks_total.load(std::memory_order_relaxed);
-                const std::uint64_t cap = state.capture_frames_total.load(std::memory_order_relaxed);
-                const std::uint64_t ren = state.render_frames_total.load(std::memory_order_relaxed);
-                const std::uint64_t underruns = state.underrun_count.load(std::memory_order_relaxed);
-                const std::uint64_t overruns = state.overrun_count.load(std::memory_order_relaxed);
-                const std::uint64_t max_cb_us =
-                    state.max_callback_us.exchange(0, std::memory_order_relaxed);
+                const std::uint64_t cap_cb =
+                    state.counters.capture_callbacks.load(std::memory_order_relaxed);
+                const std::uint64_t ren_cb =
+                    state.counters.render_callbacks.load(std::memory_order_relaxed);
+                const std::uint64_t cap_frames =
+                    state.counters.capture_frames_device.load(std::memory_order_relaxed);
+                const std::uint64_t ren_frames =
+                    state.counters.render_frames_device.load(std::memory_order_relaxed);
+                const std::uint64_t cap_disc =
+                    state.counters.capture_discontinuities.load(std::memory_order_relaxed);
+                const std::uint64_t cap_silent =
+                    state.counters.capture_silent_packets.load(std::memory_order_relaxed);
+                const std::uint64_t ren_starve =
+                    state.counters.render_starvation_events.load(std::memory_order_relaxed);
+                const std::uint64_t ring_underruns =
+                    state.counters.bridge_ring_underruns.load(std::memory_order_relaxed);
+                const std::uint64_t ring_overruns =
+                    state.counters.bridge_ring_overruns.load(std::memory_order_relaxed);
+                const std::uint64_t max_cap_us =
+                    state.counters.max_capture_cb_us.exchange(0, std::memory_order_relaxed);
+                const std::uint64_t max_ren_us =
+                    state.counters.max_render_cb_us.exchange(0, std::memory_order_relaxed);
                 const std::uint64_t ctrl_seq =
-                    state.last_control_seq.load(std::memory_order_relaxed);
-                const std::int64_t drift_frames =
-                    static_cast<std::int64_t>(cap) - static_cast<std::int64_t>(ren);
-                const double drift_ppm =
-                    (ren > 0)
-                        ? (1e6 * static_cast<double>(drift_frames) / static_cast<double>(ren))
-                        : 0.0;
+                    state.counters.last_control_seq.load(std::memory_order_relaxed);
+
+                const auralyze::bridge::ClockDriftEstimate drift = drift_estimator.compute();
 
                 std::printf(
-                    "[SOAK t=%llus] cb=%llu cap_frames=%llu ren_frames=%llu "
-                    "drift_frames=%lld (%.1f ppm) underruns=%llu overruns=%llu max_cb_us=%llu\n",
+                    "[SOAK t=%llus] cap_cb=%llu ren_cb=%llu cap_frames=%llu ren_frames=%llu "
+                    "drift=%+.2fppm (cap=%+.2f ren=%+.2f%s) "
+                    "cap_disc=%llu cap_silent=%llu ren_starve=%llu "
+                    "ring_ur=%llu ring_or=%llu max_cap_us=%llu max_ren_us=%llu\n",
                     elapsed_s,
-                    static_cast<unsigned long long>(cb),
-                    static_cast<unsigned long long>(cap),
-                    static_cast<unsigned long long>(ren),
-                    static_cast<long long>(drift_frames),
-                    drift_ppm,
-                    static_cast<unsigned long long>(underruns),
-                    static_cast<unsigned long long>(overruns),
-                    static_cast<unsigned long long>(max_cb_us));
+                    static_cast<unsigned long long>(cap_cb),
+                    static_cast<unsigned long long>(ren_cb),
+                    static_cast<unsigned long long>(cap_frames),
+                    static_cast<unsigned long long>(ren_frames),
+                    drift.drift_ppm,
+                    drift.cap_ppm,
+                    drift.ren_ppm,
+                    drift.valid ? "" : " warming",
+                    static_cast<unsigned long long>(cap_disc),
+                    static_cast<unsigned long long>(cap_silent),
+                    static_cast<unsigned long long>(ren_starve),
+                    static_cast<unsigned long long>(ring_underruns),
+                    static_cast<unsigned long long>(ring_overruns),
+                    static_cast<unsigned long long>(max_cap_us),
+                    static_cast<unsigned long long>(max_ren_us));
                 std::fflush(stdout);
 
                 if (soak_csv != nullptr)
                 {
-                    std::fprintf(soak_csv,
-                                 "%llu,%llu,%llu,%llu,%lld,%.3f,%llu,%llu,%llu,%llu\n",
-                                 elapsed_s,
-                                 static_cast<unsigned long long>(cb),
-                                 static_cast<unsigned long long>(cap),
-                                 static_cast<unsigned long long>(ren),
-                                 static_cast<long long>(drift_frames),
-                                 drift_ppm,
-                                 static_cast<unsigned long long>(underruns),
-                                 static_cast<unsigned long long>(overruns),
-                                 static_cast<unsigned long long>(max_cb_us),
-                                 static_cast<unsigned long long>(ctrl_seq));
+                    std::fprintf(
+                        soak_csv,
+                        "%llu,%llu,%llu,%llu,%llu,%.3f,%.3f,%.3f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                        elapsed_s,
+                        static_cast<unsigned long long>(cap_cb),
+                        static_cast<unsigned long long>(ren_cb),
+                        static_cast<unsigned long long>(cap_frames),
+                        static_cast<unsigned long long>(ren_frames),
+                        drift.cap_ppm,
+                        drift.ren_ppm,
+                        drift.drift_ppm,
+                        static_cast<unsigned long long>(cap_disc),
+                        static_cast<unsigned long long>(cap_silent),
+                        static_cast<unsigned long long>(ren_starve),
+                        static_cast<unsigned long long>(ring_underruns),
+                        static_cast<unsigned long long>(ring_overruns),
+                        static_cast<unsigned long long>(max_cap_us),
+                        static_cast<unsigned long long>(max_ren_us),
+                        static_cast<unsigned long long>(ctrl_seq));
                     std::fflush(soak_csv);
                 }
 
@@ -862,10 +761,9 @@ int main(int argc, char** argv)
     }
 
     std::printf("\nStopping Auralyze Bridge...\n");
-    ma_device_uninit(&device);
+    engine.stop();
     publish_live_telemetry(state, false);
     state.ipc.close();
     auralyze_destroy(state.handle);
-    ma_context_uninit(&ctx);
     return 0;
 }

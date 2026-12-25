@@ -10,6 +10,7 @@ add_executable(auralyze_tests
     test_engine.cpp
     test_personal_calibrator.cpp
     test_ipc_primitives.cpp
+    test_soak_telemetry.cpp
 )
 
 target_include_directories(auralyze_tests
@@ -109,4 +110,5 @@ if(AURALYZE_BUILD_BRIDGE AND TARGET auralyze_ipc AND TARGET auralyze_bridge)
     endif()
 
     add_test(NAME BridgeSelfTest COMMAND auralyze_bridge --self-test)
+    add_test(NAME BridgeFaultInjectionTest COMMAND auralyze_bridge --self-test-faults)
 endif()
