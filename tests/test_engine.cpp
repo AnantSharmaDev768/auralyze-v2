@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -258,6 +259,118 @@ TEST(AuralyzeEngineTest, ArbitraryLargeBlockSizeMatchesChunkedProcessingWithin1e
         EXPECT_NEAR(big_l[n], small_l[n], 1e-12);
         EXPECT_NEAR(big_r[n], small_r[n], 1e-12);
     }
+}
+
+TEST(AuralyzeEngineTest, CoreNaNInputRecoveryTest)
+{
+    auto engine = std::make_unique<auralyze::AuralyzeEngine>();
+    engine->prepare(kSampleRate, 2, 1.5);
+    engine->headphone_eq().apply_band_immediate(
+        0, {true, {auralyze::FilterType::Bell, 1000.0, 1.5, 4.0}});
+    engine->personal_eq().apply_band_immediate(
+        0, {true, {auralyze::FilterType::LowShelf, 120.0, 0.7071, 3.0}});
+    engine->crossfeed().apply_params_immediate(
+        auralyze::CrossfeedParams::from_preset(auralyze::CrossfeedPreset::Medium));
+    engine->crossfeed().apply_bypass_immediate(false);
+    engine->limiter().apply_params_immediate({-0.5, 50.0});
+
+    constexpr std::size_t kBlockSize = 128;
+    std::vector<float> l(kBlockSize, 0.0f);
+    std::vector<float> r(kBlockSize, 0.0f);
+    float* ptrs[2]{l.data(), r.data()};
+
+    // Inject NaN and +Inf directly into process()
+    l[0] = std::numeric_limits<float>::quiet_NaN();
+    r[0] = std::numeric_limits<float>::infinity();
+    l[1] = std::numeric_limits<float>::infinity();
+    r[1] = std::numeric_limits<float>::quiet_NaN();
+    engine->process(auralyze::AudioBufferView<float>(ptrs, 2, kBlockSize));
+
+    // Follow with 1,000 blocks of normal finite audio and assert 100% finite outputs
+    std::size_t non_finite_count = 0;
+    for (std::size_t blk = 0; blk < 1000; ++blk)
+    {
+        for (std::size_t n = 0; n < kBlockSize; ++n)
+        {
+            const double t = static_cast<double>(blk * kBlockSize + n) / kSampleRate;
+            l[n] = static_cast<float>(0.5 * std::sin(2.0 * std::numbers::pi * 997.0 * t));
+            r[n] = static_cast<float>(0.5 * std::cos(2.0 * std::numbers::pi * 440.0 * t));
+        }
+        engine->process(auralyze::AudioBufferView<float>(ptrs, 2, kBlockSize));
+        for (std::size_t n = 0; n < kBlockSize; ++n)
+        {
+            if (!std::isfinite(l[n]) || !std::isfinite(r[n]))
+            {
+                ++non_finite_count;
+            }
+        }
+    }
+
+    EXPECT_EQ(non_finite_count, 0u)
+        << "Filter/limiter state remained poisoned after NaN/+Inf input";
+}
+
+TEST(AuralyzeEngineTest, LoudnessMatchedBypassLimiterTest)
+{
+    auto engine = std::make_unique<auralyze::AuralyzeEngine>();
+    engine->prepare(kSampleRate, 2, 1.5);
+
+    // +12 dB wet boost forces match_gain toward +12 dB (4.0x) when wet stays below ceiling
+    constexpr double kCeilingDb = -1.0;
+    const double ceiling_lin = std::pow(10.0, kCeilingDb / 20.0);
+    engine->headphone_eq().apply_preamp_db_immediate(12.0);
+    engine->crossfeed().apply_bypass_immediate(true);
+    engine->limiter().apply_params_immediate({kCeilingDb, 50.0});
+    engine->apply_loudness_match_bypass_immediate(true);
+    engine->apply_master_bypass_immediate(false);
+
+    constexpr std::size_t kBlockSize = 128;
+    std::vector<float> l(kBlockSize);
+    std::vector<float> r(kBlockSize);
+    float* ptrs[2]{l.data(), r.data()};
+
+    // Prime RMS tracker with -18 dBFS sine so wet is -6 dBFS (well below ceiling) -> +12 dB match gain
+    const double quiet_amp = std::pow(10.0, -18.0 / 20.0);
+    for (std::size_t blk = 0; blk < 750; ++blk)
+    {
+        for (std::size_t n = 0; n < kBlockSize; ++n)
+        {
+            const double t = static_cast<double>(blk * kBlockSize + n) / kSampleRate;
+            const float s = static_cast<float>(quiet_amp * std::sin(2.0 * std::numbers::pi * 1000.0 * t));
+            l[n] = s;
+            r[n] = s;
+        }
+        engine->process(auralyze::AudioBufferView<float>(ptrs, 2, kBlockSize));
+    }
+
+    ASSERT_GT(engine->telemetry().ab_match_gain_db, 10.0);
+
+    // Switch to loudness-matched bypass and drive a full-scale (1.0) sine wave
+    engine->apply_master_bypass_immediate(true);
+
+    double max_peak = 0.0;
+    for (std::size_t blk = 0; blk < 16; ++blk)
+    {
+        for (std::size_t n = 0; n < kBlockSize; ++n)
+        {
+            const double t = static_cast<double>((750 + blk) * kBlockSize + n) / kSampleRate;
+            const float s = static_cast<float>(std::sin(2.0 * std::numbers::pi * 1000.0 * t));
+            l[n] = s;
+            r[n] = s;
+        }
+        engine->process(auralyze::AudioBufferView<float>(ptrs, 2, kBlockSize));
+        for (std::size_t n = 0; n < kBlockSize; ++n)
+        {
+            ASSERT_TRUE(std::isfinite(l[n]));
+            ASSERT_TRUE(std::isfinite(r[n]));
+            max_peak = std::max(max_peak, std::abs(static_cast<double>(l[n])));
+            max_peak = std::max(max_peak, std::abs(static_cast<double>(r[n])));
+        }
+    }
+
+    EXPECT_LE(max_peak, ceiling_lin + 1e-5)
+        << "Loudness-matched bypass exceeded limiter ceiling: max_peak=" << max_peak
+        << " > ceiling=" << ceiling_lin;
 }
 
 } // namespace

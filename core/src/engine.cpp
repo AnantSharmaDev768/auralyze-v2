@@ -172,6 +172,7 @@ void AuralyzeEngine::process_impl(AudioBufferView<SampleType> buffer) noexcept
     double input_peak = 0.0;
     double output_peak = 0.0;
     double min_limiter_gr_db = 0.0;
+    bool output_had_non_finite = false;
 
     std::size_t offset = 0;
     while (offset < total_frames)
@@ -187,16 +188,18 @@ void AuralyzeEngine::process_impl(AudioBufferView<SampleType> buffer) noexcept
             wet_ptrs[ch] = s.wet_scratch[ch].data();
         }
 
-        // 3a. Track input peak, feed dry delay ring, populate dry_scratch & wet_scratch
-        const std::size_t delay_samples = s.dry_delay_samples;
-        std::size_t delay_pos = s.dry_delay_pos;
-
+        // 3a. Sanitize non-finite inputs to 0.0 before any filter/RMS stage,
+        //     track input peak, and populate aligned dry_scratch & wet_scratch.
         for (std::size_t n = 0; n < chunk_frames; ++n)
         {
             for (std::size_t ch = 0; ch < channels; ++ch)
             {
                 const SampleType* src = out_ptrs[ch];
-                const double x = (src != nullptr) ? static_cast<double>(src[n]) : 0.0;
+                double x = (src != nullptr) ? static_cast<double>(src[n]) : 0.0;
+                if (!std::isfinite(x))
+                {
+                    x = 0.0;
+                }
 
                 const double ax = std::abs(x);
                 if (ax > input_peak)
@@ -204,42 +207,20 @@ void AuralyzeEngine::process_impl(AudioBufferView<SampleType> buffer) noexcept
                     input_peak = ax;
                 }
 
-                double delayed_dry = x;
-                if (delay_samples > 0)
-                {
-                    delayed_dry = s.dry_delay[ch][delay_pos];
-                    s.dry_delay[ch][delay_pos] = x;
-                }
-
-                s.dry_scratch[ch][n] = delayed_dry;
+                s.dry_scratch[ch][n] = x;
                 s.wet_scratch[ch][n] = x;
             }
-
-            if (delay_samples > 0)
-            {
-                ++delay_pos;
-                if (delay_pos >= delay_samples)
-                {
-                    delay_pos = 0;
-                }
-            }
         }
-        s.dry_delay_pos = delay_pos;
 
-        // 3b. Run 4-stage DSP cascade in-place on wet_scratch (64-bit double internal precision)
+        // 3b. Run zero-latency DSP stages (Headphone AutoEQ, Personal EQ, Crossfeed)
+        //     in 64-bit double precision BEFORE the loudness-matched A/B mix.
         const AudioBufferView<double> wet_view(wet_ptrs.data(), channels, chunk_frames);
         headphone_eq_.process(wet_view);
         personal_eq_.process(wet_view);
         crossfeed_.process(wet_view);
-        limiter_.process(wet_view);
 
-        const double block_gr_db = limiter_.current_gain_reduction_db();
-        if (block_gr_db < min_limiter_gr_db)
-        {
-            min_limiter_gr_db = block_gr_db;
-        }
-
-        // 3c & 3d. Update leaky RMS trackers, A/B loudness match, and master bypass crossfade
+        // 3c. Update sample-aligned leaky RMS trackers and mix dry/wet into wet_scratch
+        //     so the lookahead limiter always protects the final output stage.
         const double inv_channels = 1.0 / static_cast<double>(channels);
         const double rms_alpha = s.rms_alpha;
 
@@ -270,28 +251,63 @@ void AuralyzeEngine::process_impl(AudioBufferView<SampleType> buffer) noexcept
 
             for (std::size_t ch = 0; ch < channels; ++ch)
             {
+                const double dry = s.dry_scratch[ch][n];
+                const double wet = s.wet_scratch[ch][n];
+                const double dry_ref = s.loudness_match_enabled ? (dry * match_gain) : dry;
+
+                double mixed = 0.0;
+                if (wet_mix >= 1.0)
+                {
+                    mixed = wet;
+                }
+                else if (wet_mix <= 0.0)
+                {
+                    mixed = dry_ref;
+                }
+                else
+                {
+                    mixed = wet * wet_mix + dry_ref * (1.0 - wet_mix);
+                }
+
+                s.wet_scratch[ch][n] = std::isfinite(mixed) ? mixed : 0.0;
+            }
+        }
+
+        // 3d. Apply lookahead limiter AFTER loudness-matched A/B mix so no host
+        //     or bypass state can exceed the configured ceiling.
+        limiter_.process(wet_view);
+
+        const double block_gr_db = limiter_.current_gain_reduction_db();
+        if (block_gr_db < min_limiter_gr_db)
+        {
+            min_limiter_gr_db = block_gr_db;
+        }
+
+        // 3e. Output sanitizer: replace any non-finite output with 0.0 (flagging state reset)
+        //     and clamp finite samples to [-1.0, 1.0].
+        for (std::size_t n = 0; n < chunk_frames; ++n)
+        {
+            for (std::size_t ch = 0; ch < channels; ++ch)
+            {
                 SampleType* dst = out_ptrs[ch];
                 if (dst == nullptr)
                 {
                     continue;
                 }
 
-                const double dry = s.dry_scratch[ch][n];
-                const double wet = s.wet_scratch[ch][n];
-                const double dry_ref = s.loudness_match_enabled ? (dry * match_gain) : dry;
-
-                double out = 0.0;
-                if (wet_mix >= 1.0)
+                double out = s.wet_scratch[ch][n];
+                if (!std::isfinite(out))
                 {
-                    out = wet;
+                    out = 0.0;
+                    output_had_non_finite = true;
                 }
-                else if (wet_mix <= 0.0)
+                else if (out > 1.0)
                 {
-                    out = dry_ref;
+                    out = 1.0;
                 }
-                else
+                else if (out < -1.0)
                 {
-                    out = wet * wet_mix + dry_ref * (1.0 - wet_mix);
+                    out = -1.0;
                 }
 
                 const double aout = std::abs(out);
@@ -305,6 +321,12 @@ void AuralyzeEngine::process_impl(AudioBufferView<SampleType> buffer) noexcept
         }
 
         offset += chunk_frames;
+    }
+
+    if (output_had_non_finite)
+    {
+        reset();
+        return;
     }
 
     // 4. Publish relaxed UI telemetry

@@ -7,7 +7,7 @@ endif()
 FetchContent_Declare(
     miniaudio
     GIT_REPOSITORY https://github.com/mackron/miniaudio.git
-    GIT_TAG master
+    GIT_TAG 0.11.26
     GIT_SHALLOW TRUE
     SOURCE_SUBDIR cmake_skip
 )

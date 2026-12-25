@@ -432,6 +432,12 @@ AuralyzeStatus auralyze_set_loudness_match_bypass(AuralyzeHandle* handle,
     }
 }
 
+/*
+ * Audio process() boundary: AuralyzeEngine::process() and all DSP sub-stages are
+ * strictly noexcept / non-throwing by construction.
+ * Note: try/catch(...) in lifecycle/configuration calls acts as a boundary guard,
+ * whereas any exception escaping a noexcept call terminates before catch(...) runs.
+ */
 AuralyzeStatus auralyze_process_f32_planar(AuralyzeHandle* handle,
                                            float* const* channels,
                                            size_t num_channels,

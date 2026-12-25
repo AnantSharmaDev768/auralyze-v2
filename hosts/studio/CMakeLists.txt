@@ -20,15 +20,14 @@ FetchContent_MakeAvailable(glfw)
 FetchContent_Declare(
     imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG master
-    GIT_SHALLOW TRUE
+    GIT_TAG 34e18a4b854a19f7fe8bb4e1185d3e332ab0950f
 )
 FetchContent_MakeAvailable(imgui)
 
 FetchContent_Declare(
     miniaudio
     GIT_REPOSITORY https://github.com/mackron/miniaudio.git
-    GIT_TAG master
+    GIT_TAG 0.11.26
     GIT_SHALLOW TRUE
     SOURCE_SUBDIR cmake_skip
 )

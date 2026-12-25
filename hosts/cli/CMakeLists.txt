@@ -3,8 +3,7 @@ include(FetchContent)
 FetchContent_Declare(
     dr_libs
     GIT_REPOSITORY https://github.com/mackron/dr_libs.git
-    GIT_TAG master
-    GIT_SHALLOW TRUE
+    GIT_TAG dfbebc36e7a17a0f9511798c1bd77d96f0e74413
 )
 FetchContent_MakeAvailable(dr_libs)
 

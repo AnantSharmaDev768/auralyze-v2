@@ -562,44 +562,16 @@ BenchMetrics run_bench_scenario(const std::string& name,
     return m;
 }
 
-double measure_unity_thdn_db(double sample_rate)
+double measure_coherent_thdn_db(const std::vector<float>& buf,
+                                std::size_t start,
+                                std::size_t n_eval,
+                                double w0)
 {
-    auto engine = std::make_unique<auralyze::AuralyzeEngine>();
-    engine->prepare(sample_rate, 2, 1.5);
-    engine->crossfeed().apply_bypass_immediate(true);
-    engine->limiter().apply_params_immediate({-0.3, 50.0});
-
-    const std::size_t latency = engine->latency_samples();
-    const std::size_t n_eval = static_cast<std::size_t>(sample_rate); // 1.0 s -> exact 1 kHz bin
-    const std::size_t total_frames = n_eval + latency;
-
-    const double amp = std::pow(10.0, -6.0 / 20.0);
-    const double w0 = 2.0 * std::numbers::pi * 1000.0 / sample_rate;
-
-    std::vector<float> buf_l(total_frames);
-    std::vector<float> buf_r(total_frames);
-    for (std::size_t n = 0; n < total_frames; ++n)
-    {
-        const float s = static_cast<float>(amp * std::sin(w0 * static_cast<double>(n)));
-        buf_l[n] = s;
-        buf_r[n] = s;
-    }
-
-    float* ptrs[2]{buf_l.data(), buf_r.data()};
-    auralyze::AudioBufferView<float> view(ptrs, 2, total_frames);
-    constexpr std::size_t kBlock = 128;
-    for (std::size_t off = 0; off < total_frames; off += kBlock)
-    {
-        engine->process(view.slice(off, std::min(kBlock, total_frames - off)));
-    }
-
-    // Coherent fundamental projection over [latency .. latency + n_eval)
     double sum_cos = 0.0;
     double sum_sin = 0.0;
     for (std::size_t i = 0; i < n_eval; ++i)
     {
-        const std::size_t idx = latency + i;
-        const double y = static_cast<double>(buf_l[idx]);
+        const double y = static_cast<double>(buf[start + i]);
         const double phase = w0 * static_cast<double>(i);
         sum_cos += y * std::cos(phase);
         sum_sin += y * std::sin(phase);
@@ -612,8 +584,7 @@ double measure_unity_thdn_db(double sample_rate)
     double noise_pow = 0.0;
     for (std::size_t i = 0; i < n_eval; ++i)
     {
-        const std::size_t idx = latency + i;
-        const double y = static_cast<double>(buf_l[idx]);
+        const double y = static_cast<double>(buf[start + i]);
         const double phase = w0 * static_cast<double>(i);
         const double s_fund = a * std::cos(phase) + b * std::sin(phase);
         const double err = y - s_fund;
@@ -623,6 +594,157 @@ double measure_unity_thdn_db(double sample_rate)
 
     const double ratio = noise_pow / std::max(fund_pow, 1e-30);
     return 10.0 * std::log10(std::max(ratio, 1e-18));
+}
+
+struct SignalIntegrityBench
+{
+    double raw_f32_ref_db = 0.0;
+    double static_eq_db = 0.0;
+    double active_limiter_thdn_db = 0.0;
+    double active_limiter_gr_db = 0.0;
+    double dynamic_limiter_thdn_db = 0.0;
+    double dynamic_limiter_gr_db = 0.0;
+};
+
+SignalIntegrityBench measure_signal_integrity(double sample_rate)
+{
+    SignalIntegrityBench out{};
+    const std::size_t n_eval = static_cast<std::size_t>(sample_rate); // 1.0 s -> exact 1 kHz bin
+    const double w0 = 2.0 * std::numbers::pi * 1000.0 / sample_rate;
+    constexpr std::size_t kBlock = 128;
+
+    // (a) Raw float32 input reference vs static linear 10-band EQ pass-through (1 kHz, -6 dBFS)
+    {
+        const double amp = std::pow(10.0, -6.0 / 20.0);
+        std::vector<float> ref_l(n_eval);
+        for (std::size_t n = 0; n < n_eval; ++n)
+        {
+            ref_l[n] = static_cast<float>(amp * std::sin(w0 * static_cast<double>(n)));
+        }
+        out.raw_f32_ref_db = measure_coherent_thdn_db(ref_l, 0, n_eval, w0);
+
+        auto engine = std::make_unique<auralyze::AuralyzeEngine>();
+        engine->prepare(sample_rate, 2, 1.5);
+        configure_ten_band_eq(engine->headphone_eq(), -4.5);
+        engine->crossfeed().apply_bypass_immediate(true);
+        engine->limiter().apply_bypass_immediate(true);
+
+        const std::size_t latency = engine->latency_samples();
+        const std::size_t settle = static_cast<std::size_t>(sample_rate); // 1.0 s settle
+        const std::size_t total = settle + n_eval + latency;
+        std::vector<float> buf_l(total);
+        std::vector<float> buf_r(total);
+        for (std::size_t n = 0; n < total; ++n)
+        {
+            const float s = static_cast<float>(amp * std::sin(w0 * static_cast<double>(n)));
+            buf_l[n] = s;
+            buf_r[n] = s;
+        }
+        float* ptrs[2]{buf_l.data(), buf_r.data()};
+        auralyze::AudioBufferView<float> view(ptrs, 2, total);
+        for (std::size_t off = 0; off < total; off += kBlock)
+        {
+            engine->process(view.slice(off, std::min(kBlock, total - off)));
+        }
+        out.static_eq_db = measure_coherent_thdn_db(buf_l, latency + settle, n_eval, w0);
+    }
+
+    // (b) Active limiter THD+N (1 kHz, 0 dBFS input, -6.0 dBFS ceiling -> 6 dB active GR)
+    {
+        auto engine = std::make_unique<auralyze::AuralyzeEngine>();
+        engine->prepare(sample_rate, 2, 1.5);
+        engine->crossfeed().apply_bypass_immediate(true);
+        engine->limiter().apply_bypass_immediate(false);
+        engine->limiter().apply_params_immediate({-6.0, 50.0});
+
+        const std::size_t latency = engine->latency_samples();
+        const std::size_t settle = static_cast<std::size_t>(sample_rate); // 1.0 s settle
+        const std::size_t total = settle + n_eval + latency;
+        std::vector<float> buf_l(total);
+        std::vector<float> buf_r(total);
+        for (std::size_t n = 0; n < total; ++n)
+        {
+            const float s = static_cast<float>(std::sin(w0 * static_cast<double>(n)));
+            buf_l[n] = s;
+            buf_r[n] = s;
+        }
+        float* ptrs[2]{buf_l.data(), buf_r.data()};
+        auralyze::AudioBufferView<float> view(ptrs, 2, total);
+        for (std::size_t off = 0; off < total; off += kBlock)
+        {
+            engine->process(view.slice(off, std::min(kBlock, total - off)));
+            const double gr = engine->telemetry().limiter_gr_db;
+            if (gr < out.active_limiter_gr_db)
+            {
+                out.active_limiter_gr_db = gr;
+            }
+        }
+        out.active_limiter_thdn_db =
+            measure_coherent_thdn_db(buf_l, latency + settle, n_eval, w0);
+    }
+
+    // (c) Dynamic active limiter THD+N (100 Hz, 0 dBFS in, -6.0 dBFS ceiling, 50 ms release)
+    //     At 100 Hz, half-period is 5.0 ms > 1.5 ms lookahead so release modulation occurs.
+    {
+        const double w100 = 2.0 * std::numbers::pi * 100.0 / sample_rate;
+        auto engine = std::make_unique<auralyze::AuralyzeEngine>();
+        engine->prepare(sample_rate, 2, 1.5);
+        engine->crossfeed().apply_bypass_immediate(true);
+        engine->limiter().apply_bypass_immediate(false);
+        engine->limiter().apply_params_immediate({-6.0, 50.0});
+
+        const std::size_t latency = engine->latency_samples();
+        const std::size_t settle = static_cast<std::size_t>(sample_rate); // 1.0 s settle
+        const std::size_t total = settle + n_eval + latency;
+        std::vector<float> buf_l(total);
+        std::vector<float> buf_r(total);
+        for (std::size_t n = 0; n < total; ++n)
+        {
+            const float s = static_cast<float>(std::sin(w100 * static_cast<double>(n)));
+            buf_l[n] = s;
+            buf_r[n] = s;
+        }
+        float* ptrs[2]{buf_l.data(), buf_r.data()};
+        auralyze::AudioBufferView<float> view(ptrs, 2, total);
+        for (std::size_t off = 0; off < total; off += kBlock)
+        {
+            engine->process(view.slice(off, std::min(kBlock, total - off)));
+            const double gr = engine->telemetry().limiter_gr_db;
+            if (gr < out.dynamic_limiter_gr_db)
+            {
+                out.dynamic_limiter_gr_db = gr;
+            }
+        }
+        out.dynamic_limiter_thdn_db =
+            measure_coherent_thdn_db(buf_l, latency + settle, n_eval, w100);
+    }
+
+    return out;
+}
+
+const char* compiler_flags_summary()
+{
+#if defined(_MSC_VER)
+    #if defined(NDEBUG)
+    return "MSVC Release (/O2 /Ob2 /DNDEBUG /MD /W4 /WX)";
+    #else
+    return "MSVC Debug (/Od /MDd /W4 /WX)";
+    #endif
+#elif defined(__clang__)
+    #if defined(NDEBUG)
+    return "Clang Release (-O2/-O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror)";
+    #else
+    return "Clang Debug (-Wall -Wextra -Wpedantic -Werror)";
+    #endif
+#elif defined(__GNUC__)
+    #if defined(NDEBUG)
+    return "GCC Release (-O2/-O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror)";
+    #else
+    return "GCC Debug (-Wall -Wextra -Wpedantic -Werror)";
+    #endif
+#else
+    return "Unknown compiler";
+#endif
 }
 
 int run_bench(int argc, char** argv)
@@ -750,11 +872,16 @@ int run_bench(int argc, char** argv)
         }));
 
     const double budget_us = (static_cast<double>(block_size) / sample_rate) * 1e6;
-    const double thdn_db = measure_unity_thdn_db(sample_rate);
+    const std::size_t warmup_blocks =
+        std::min(total_frames, sr_u) / std::max<std::size_t>(block_size, 1);
+    const SignalIntegrityBench sig = measure_signal_integrity(sample_rate);
 
     std::cout << "Auralyze Benchmark (" << sr_u << " Hz, block=" << block_size
               << ", duration=" << seconds << " s, block budget=" << std::fixed
               << std::setprecision(2) << budget_us << " us)\n";
+    std::cout << "Methodology: single-threaded (1 logical core), CPU % = wall_time / audio_duration "
+                 "(normalized to block budget), warm-up = " << warmup_blocks
+              << " blocks (1.0 s excluded), compiler = " << compiler_flags_summary() << '\n';
     std::cout << std::left << std::setw(58) << "Scenario"
               << std::right << std::setw(12) << "ns/sample"
               << std::setw(14) << "us/block"
@@ -773,8 +900,20 @@ int run_bench(int argc, char** argv)
     }
 
     std::cout << std::string(108, '-') << '\n';
-    std::cout << "Unity Full-Chain 1 kHz (-6 dBFS, f32) THD+N: "
-              << std::fixed << std::setprecision(2) << thdn_db << " dB\n";
+    std::cout << std::fixed << std::setprecision(2)
+              << "Signal Integrity (coherent least-squares residual, f32 I/O):\n"
+              << "  (a) Raw float32 Input Reference Noise Floor (1 kHz, -6 dBFS)     : "
+              << sig.raw_f32_ref_db << " dB\n"
+              << "  (a) Static Linear 10-Band EQ Pass-Through   (1 kHz, -6 dBFS)     : "
+              << sig.static_eq_db << " dB\n"
+              << "  (b) Steady-State Limiter THD+N (1 kHz, 0 dBFS in, -6 dBFS ceil,\n"
+              << "      1.5 ms lookahead > 0.5 ms half-period, GR="
+              << sig.active_limiter_gr_db << " dB)           : "
+              << sig.active_limiter_thdn_db << " dB\n"
+              << "  (c) Dynamic Active Limiter THD+N (100 Hz, 0 dBFS in, -6 dBFS ceil,\n"
+              << "      50 ms rel, 1.5 ms lookahead < 5.0 ms half-period, GR="
+              << sig.dynamic_limiter_gr_db << " dB): "
+              << sig.dynamic_limiter_thdn_db << " dB\n";
 
     return 0;
 }

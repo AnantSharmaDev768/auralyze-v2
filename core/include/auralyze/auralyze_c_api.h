@@ -128,7 +128,12 @@ AURALYZE_C_API AuralyzeStatus auralyze_set_loudness_match_bypass(AuralyzeHandle*
                                                                  bool enabled,
                                                                  bool immediate) AURALYZE_NOEXCEPT;
 
-/* Hard real-time audio processing (audio thread only; zero allocations, zero locks). */
+/*
+ * Hard real-time audio processing (audio thread only; zero allocations, zero locks).
+ * Non-throwing by construction: /core audio paths are noexcept and never throw.
+ * Note: catch(...) guards lifecycle/configuration boundaries above; inside noexcept
+ * paths C++ calls std::terminate() before an outer catch(...) can run.
+ */
 AURALYZE_C_API AuralyzeStatus auralyze_process_f32_planar(AuralyzeHandle* handle,
                                                           float* const* channels,
                                                           size_t num_channels,
