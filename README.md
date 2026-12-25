@@ -72,22 +72,12 @@ Measured on `Intel(R) Core(TM) i5-7300HQ CPU @ 2.50GHz`, Windows x64 (`win-msvc-
 | 10-Band Stereo AutoEQ | **1.03% CPU** | **97.52x RT** | Typical headphone correction profile |
 | Full Chain (EQ + Crossfeed + Limiter) | **1.16% CPU** | **86.56x RT** | Production end-to-end signal path |
 | 32-Band Stereo PEQ (Worst-Case) | **2.94% CPU** | **33.96x RT** | All 32 bands active & modulated |
-| Signal Integrity (Sine Fidelity) | — | **-153.04 dB THD+N** | 64-bit internal DSP pipeline (prior to float32 / 24-bit DAC quantization) |
+| Signal Integrity Benchmarks | — | **Planned (`v2.1.2`)** | Precision-separated linear noise-floor and active-limiter distortion benchmarks are being added in `v2.1.2` |
 | Automated Test Suite (`ctest`) | — | **63 / 63 Passing** | Math, zero-alloc trap, C11 ABI, PDC, CLI, CLAP, Studio & IPC stress |
 
-### 2-Hour Hardware Soak Test Results
+### 2-Hour Stability Run
 
-Measured live with `auralyze_bridge.exe` (`v2.1.1`) routing `CABLE Output (VB-Audio Virtual Cable)` → `Speakers (Realtek High Definition Audio(SST))` at **48 kHz stereo / 20 ms period** (`960` frames/callback, logged every 10 s across `730` intervals to `soak_2h.csv`):
-
-| Metric | Measured Value | Notes |
-| --- | --- | --- |
-| Total Duration | **7,300 s (2h 01m 40s)** | Continuous real-time full-duplex WASAPI run (`730` intervals) |
-| Total Callbacks | **365,001** | Live IPC updates received (`control_seq = 8,126`) |
-| Total Capture / Render Frames | **350,400,960 / 350,400,960** | Exact end-of-run frame balance |
-| Final Clock Drift | **0 frames (0.000 ppm)** | Single mid-callback read snapshot at `t=7130s` showed `-960` frames (`-2.805 ppm`, 1 period) with `0` underruns/overruns |
-| Total Underruns / Overruns | **0 / 0** | Zero xruns across the entire 2-hour run |
-| Per-Interval `max_cb_us` | **292 µs (p50) / 1,049 µs (p95) / 3,040 µs (p99)** | Typical callback duration well under 1.5 ms |
-| Peak `max_cb_us` | **7,038 µs (7.04 ms)** | Occurred at `t=6370s` during concurrent 1080p60 software x264 OBS screen recording — well within the 20 ms period budget |
+A 2-hour crash-free stability run completed with `auralyze_bridge.exe` (`v2.1.1`) routing `CABLE Output (VB-Audio Virtual Cable)` → `Speakers (Realtek High Definition Audio(SST))` at **48 kHz stereo / 20 ms period** (`365,001` callbacks over `7,300 s`, peak callback duration `7.04 ms` during concurrent 1080p60 software x264 OBS screen recording). Device-level WASAPI drift and xrun telemetry is being rebuilt for `v2.1.2`.
 
 ### DSP Modules
 1. **Cytomic 64-bit TPT State-Variable Filter (`TptSvf`)** — Topology-preserving linear trapezoidal integration in IEEE-754 double precision supporting Bell, Low/High Shelf, Low/High Pass, Notch, BandPass, and AllPass topologies, verified within `< 0.01 dB` of analytical RBJ transfer functions.
@@ -128,7 +118,7 @@ To skip optional host targets, toggle CMake options such as `-DAURALYZE_BUILD_CL
 
 ### System-Wide WASAPI Bridge (`hosts/bridge/auralyze_bridge.exe`)
 - **Wait-Free UB-Free Triple-Buffer & Audio Ring IPC (`SharedControlChannel`)**: Transfers `ControlPayload` (Studio → Bridge) and `TelemetrySnapshot` (Bridge → Studio) using cache-line-isolated, wait-free O(1) `TripleBuffer<T>` slots (`Local\AuralyzeV2ControlV4`), guarded on open/create by an init sentinel (`init_state == 2u`, `Local\AuralyzeV2InitMutex`) and non-blocking single-writer Studio lock (`Local\AuralyzeV2StudioWriterMutex`), alongside an 8192-sample power-of-two SPSC ring buffer for live post-processed mono FFT audio.
-- **Ear-Safety Clamps & Non-Finite Protection**: Sanitizes incoming control payloads (`sanitize_control_payload`: preamp `[-24, 12] dB`, frequency `[20, 20000] Hz`, Q `[0.1, 20]`, gain `[-24, 24] dB`, ceiling `[-12, -0.1] dB`, release `[5, 500] ms`, crossfeed preset bounds) and clamps/zeros output buffers before WASAPI render (`sanitize_output_block`, resetting the engine if any `NaN`/`Inf` is caught).
+- **Digital Output Sanitizer and Amplitude Guard**: Sanitizes incoming control payloads (`sanitize_control_payload`: preamp `[-24, 12] dB`, frequency `[20, 20000] Hz`, Q `[0.1, 20]`, gain `[-24, 24] dB`, ceiling `[-12, -0.1] dB`, release `[5, 500] ms`, crossfeed preset bounds) and clamps/zeros output buffers before WASAPI render (`sanitize_output_block`, resetting the engine if any `NaN`/`Inf` is caught).
 - **Pure-C11 DSP Execution via `auralyze_c.dll`**: The WASAPI duplex audio callback reads capture frames, polls triple-buffer updates, invokes `auralyze_process_f32_interleaved(...)` inside `auralyze_c.dll`, and writes processed stereo frames directly to the output playback device.
 - **Soak Diagnostics (`--soak`)**: Tracks lock-free `std::atomic<uint64_t>` callback counters (`callbacks_total`, `capture_frames_total`, `render_frames_total`, `underrun_count`, `overrun_count`, `max_callback_us`, `last_control_seq`) and reports periodic clock-drift telemetry to stdout and optional CSV (`--soak-log`).
 - **CLI Usage**:
