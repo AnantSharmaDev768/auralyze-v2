@@ -6,7 +6,7 @@
 [![C11 SDK](https://img.shields.io/badge/C%20ABI-C11%20DLL%20(74%20KB)-informational.svg)](docs/SDK_INTEGRATION.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-High-precision, real-time audio calibration and spatial DSP engine written in strict, zero-dependency C++20 with a stable pure-C11 shared ABI (`auralyze_c.dll`), native audio plugins (`CLAP`, `VST3`, standalone WASAPI), an offline CLI processor/benchmark suite, a system-wide Windows WASAPI audio bridge, and an interactive Dear ImGui Studio.
+High-precision, real-time audio calibration and spatial DSP engine written in strict, zero-dependency C++20 with a stable pure-C11 shared ABI (`auralyze_c.dll`), native audio plugins (`CLAP`, `VST3`, standalone WASAPI), an offline CLI processor/benchmark suite, a native Windows WASAPI duplex system-wide bridge, and an interactive Dear ImGui Studio.
 
 ![Auralyze Studio v2.0 Live](docs/studio_live.png)
 
@@ -19,7 +19,7 @@ Auralyze v2 strictly isolates platform-independent DSP inside `/core` from OS au
 |  /core  (Zero-Dependency C++20 Static DSP Engine: auralyze_core)             |
 |                                                                              |
 |  AudioIn -> [Headphone AutoEQ] -> [8/32-Band Personal EQ] -> [TPT Crossfeed] |
-|          -> [Lookahead Limiter] -> [Loudness-Matched A/B] -> AudioOut        |
+|          -> [Loudness-Matched A/B] -> [Sample-Peak Limiter] -> AudioOut      |
 +--------------------------------------+---------------------------------------+
                                        |
       +--------------------+-----------+-----------+--------------------+
@@ -27,18 +27,19 @@ Auralyze v2 strictly isolates platform-independent DSP inside `/core` from OS au
 +-----------+   +---------------------+   +------------------+   +-------------+
 | hosts/cli |   | hosts/clap          |   | hosts/studio     |   | auralyze_c  |
 | Offline   |   | CLAP / VST3 /       |   | Dear ImGui +     |   | Pure-C11    |
-| WAV &     |   | WASAPI Standalone   |   | 2048-pt Lock-    |   | OEM DLL     |
-| Benchmark |   | (clap-wrapper)      |   | Free FFT +       |   | (74 KB ABI) |
-+-----------+   +---------------------+   | Wizard/Blind A/B |   +------+------+
-                                          +--------+---------+          |
+| WAV &     |   | WASAPI Standalone   |   | 60 FPS Pacer +   |   | OEM DLL     |
+| Benchmark |   | (clap-wrapper)      |   | 2048-pt FFT      |   | (74 KB ABI) |
++-----------+   +---------------------+   +--------+---------+   +------+------+
                                                    |                    |
-                  Wait-Free Shared Memory IPC      |                    |
-                  (Local\AuralyzeV2ControlV4:      |                    |
-                   UB-Free Triple-Buffer + Init    |                    v
-                   Sentinel + 8192 SPSC Ring)      +---------> +-----------------+
+                  Crash-Safe Shared Memory IPC     |                    |
+                  (Local\AuralyzeV2ControlV5 /     |                    |
+                   AUR3: Packed TripleBuffer<T> +  |                    v
+                   Drop-on-Full SPSC FFT Ring)     +---------> +-----------------+
                                                                | hosts/bridge    |
-                  [Windows Apps] -> [VB-Cable] -> WASAPI In -> | Duplex WASAPI   |
-                                                               | + --soak Logger |
+                  [Windows Apps] -> [VB-Cable] -> WASAPI In -> | Native WASAPI   |
+                                                               | Duplex + MMCSS  |
+                                                               | "Pro Audio" +   |
+                                                               | IAudioClock     |
                                                                | -> Headphones   |
                                                                +-----------------+
 ```
@@ -49,49 +50,64 @@ auralyze-v2/
 ├── hosts/
 │   ├── cli/               # Offline WAV processor & DSP benchmark runner (dr_libs)
 │   ├── clap/              # CLAP, VST3, and WASAPI standalone host (clap-wrapper)
-│   ├── bridge/            # System-wide WASAPI duplex audio bridge & wait-free TripleBuffer/ring IPC
+│   ├── bridge/            # Native Windows WASAPI duplex bridge, MMCSS "Pro Audio", IAudioClock & IPC
 │   └── studio/            # Interactive Desktop Studio (Dear ImGui + GLFW + miniaudio WASAPI)
-├── tests/                 # GoogleTest suite + RtZeroAllocTest + pure-C11 ABI test (63/63 tests)
+├── tests/                 # GoogleTest suite + RtZeroAllocTest + pure-C11 ABI + TSan IPC/soak tests (79/79)
 └── docs/                  # OEM/B2B SDK integration guide & live Studio preview
 ```
 
 ### Core Engineering Guarantees
 - **Zero Dependencies in `/core`**: `auralyze_core` depends solely on C++20 and compiler intrinsics (no `windows.h`, Win32, COM, JUCE, or third-party headers).
-- **Hard Real-Time Safety (Proven via `RtZeroAllocTest`)**: Audio `process()` paths execute with zero heap allocations (verified by overriding global `operator new` / `operator new[]` across 200 modulated blocks), zero locks/mutexes, zero exceptions, zero I/O, and portable FTZ denormal protection (`ScopedDenormalGuard`: MXCSR FTZ/DAZ on x86/x64, FPCR FZ bit 24 on AArch64, documented no-op elsewhere).
-- **C11 ABI Firewall**: `auralyze_c` exports `auralyze_abi_version()` (`AURALYZE_C_ABI_VERSION = 0x00020100u`) and guards every `extern "C"` boundary with `noexcept` + `try / catch (...)` returning `AURALYZE_ERR_INTERNAL` so C++ exceptions never unwind into C hosts.
-- **Compiler Hygiene & Cross-Platform CI**: Built cleanly with `/W4 /WX` (MSVC) and `-Wall -Wextra -Wpedantic -Werror` (Clang/GCC), verified on Windows MSVC Release plus Linux Clang (`ubuntu-24.04`) ASan/UBSan, TSan, and standalone Release `RtZeroAllocTest`.
+- **Hard Real-Time Safety (Proven via `RtZeroAllocTest`)**: Audio `process()` paths execute with zero heap allocations (verified by overriding global `operator new` / `operator new[]` across 200 modulated blocks), zero locks/mutexes, zero exceptions, zero I/O, and portable FTZ denormal protection (`ScopedDenormalGuard`: MXCSR FTZ/DAZ on x86/x64, FPCR FZ bit 24 on AArch64, documented no-op elsewhere). Non-finite input samples are sanitized at entry to `process()` and the sample-peak limiter runs **after** the loudness-matched A/B mix.
+- **C11 ABI Firewall**: `auralyze_c` exports `auralyze_abi_version()` (`AURALYZE_C_ABI_VERSION = 0x00020102u`) and zero-parsing direct headphone EQ setters (`auralyze_set_headphone_preamp_db`, `auralyze_set_headphone_band`, `auralyze_clear_headphone_eq`). Audio `process()` paths are non-throwing (`noexcept`) by construction; `try / catch (...)` guards lifecycle/configuration boundaries returning `AURALYZE_ERR_INTERNAL`.
+- **Compiler Hygiene & Cross-Platform CI**: Built cleanly with `/W4 /WX` (MSVC) and `-Wall -Wextra -Wpedantic -Werror` (Clang/GCC). All third-party dependencies are pinned to immutable release tags or exact Git commit SHAs (zero floating `master`/`main` branches). All 3 GitHub Actions jobs (`windows-msvc-release`, `linux-clang-asan-ubsan`, and `linux-clang-tsan`) pass.
 
-## Verified DSP Pipeline & Benchmarks
+## Verified Benchmarks & Hardware Soak (`v2.1.2`)
 
-All **63 / 63** CTest targets (`auralyze_tests`, `CliBenchSmokeTest`, `CApiPureC11Test`, `RtZeroAllocTest`, and `BridgeSelfTest`) pass on Windows MSVC Release under `/W4 /WX`.
+All **79 / 79** CTest targets (`auralyze_tests`, `CliBenchSmokeTest`, `CApiPureC11Test`, `RtZeroAllocTest`, `BridgeSelfTest`, and `BridgeFaultInjectionTest`) pass on Windows MSVC Release under `/W4 /WX`.
 
-Measured on `Intel(R) Core(TM) i5-7300HQ CPU @ 2.50GHz`, Windows x64 (`win-msvc-release`, `48 kHz` / `128-sample` buffer):
+### DSP Throughput (`win-msvc-release`, `/O2 /W4 /WX`, 48 kHz Stereo)
+Measured on `Intel(R) Core(TM) i5-7300HQ CPU @ 2.50GHz`, Windows x64 (`block=128`, `duration=30 s`, single logical core, `1.0 s` warm-up excluded):
 
 | Workload | CPU Load | Real-Time Speedup | Notes |
 | --- | --- | --- | --- |
-| 10-Band Stereo AutoEQ | **1.03% CPU** | **97.52x RT** | Typical headphone correction profile |
-| Full Chain (EQ + Crossfeed + Limiter) | **1.16% CPU** | **86.56x RT** | Production end-to-end signal path |
-| 32-Band Stereo PEQ (Worst-Case) | **2.94% CPU** | **33.96x RT** | All 32 bands active & modulated |
-| Signal Integrity Benchmarks | — | **Planned (`v2.1.2`)** | Precision-separated linear noise-floor and active-limiter distortion benchmarks are being added in `v2.1.2` |
-| Automated Test Suite (`ctest`) | — | **63 / 63 Passing** | Math, zero-alloc trap, C11 ABI, PDC, CLI, CLAP, Studio & IPC stress |
+| 10-Band AutoEQ | **1.02% CPU** | **97.78x RT** | Typical headphone correction profile |
+| Full Chain (10-Band AutoEQ + Crossfeed + 1.5 ms Lookahead Limiter) | **1.06% CPU** | **94.09x RT** | Production end-to-end signal path |
+| Worst-Case 32-Band EQ + Crossfeed + Limiter | **2.91% CPU** | **34.39x RT** | All 32 bands active & modulated |
 
-### 2-Hour Stability Run
+### Signal Integrity (Coherent Least-Squares Residual, `f32` I/O)
 
-A 2-hour crash-free stability run completed with `auralyze_bridge.exe` (`v2.1.1`) routing `CABLE Output (VB-Audio Virtual Cable)` → `Speakers (Realtek High Definition Audio(SST))` at **48 kHz stereo / 20 ms period** (`365,001` callbacks over `7,300 s`, peak callback duration `7.04 ms` during concurrent 1080p60 software x264 OBS screen recording). Device-level WASAPI drift and xrun telemetry is being rebuilt for `v2.1.2`.
+| Measurement | Residual / THD+N | Notes |
+| --- | --- | --- |
+| Raw `float32` reference (`1 kHz`, `-6 dBFS`) | **-153.04 dB** | Input `float32` quantization floor baseline |
+| Static 10-band EQ pass-through (`1 kHz`, `-6 dBFS`) | **-150.51 dB** | Linear pass-through with active 10-band EQ |
+| Steady-state active limiter (`1 kHz`, `0 dBFS` → `-6 dBFS`) | **-153.05 dB** | `1.5 ms` lookahead > `0.5 ms` half-period (constant `-6.00 dB` GR) |
+| Dynamic active limiter (`100 Hz`, `0 dBFS` → `-6 dBFS`, `50 ms` release) | **-48.01 dB** | `1.5 ms` lookahead < `5.0 ms` half-period (real release-envelope modulation) |
+
+### Native Windows WASAPI Duplex Bridge & 2-Hour Hardware Soak
+Measured with `auralyze_bridge.exe` (`v2.1.2`) routing `CABLE Output (VB-Audio Virtual Cable)` → `Speakers (Realtek High Definition Audio(SST))` at **48 kHz stereo `float32`**, **40 ms buffers** (`1,920` frames), **10 ms native engine period**, registered under **MMCSS `"Pro Audio"`**:
+
+- **Duration & Continuity:** `7,260 s` (`2.017 hr`), `726` consecutive `10 s` rows (`0` timestamp gaps, `0` `NaN`/`Inf` ppm), `726,002` capture callbacks / `726,005` render callbacks (`348.48M` frames).
+- **Fault Counters:** `cap_disc = 0`, `cap_silent = 0`, `ren_starve = 0`, `ring_overruns = 0`; `ring_underruns = 0` across the full 2-hour window (`t = 10..7250 s`, `2.014 hr`) with `1` single-period bridge ring underrun on the final row (`t = 7260 s`) at shutdown/tail.
+- **Callback Latency (vs `10,000 µs` native engine period):**
+  - `max_cap_us`: p50 **`33.0 µs`** / p95 **`113.5 µs`** / p99 **`171.8 µs`** / max **`255 µs`**
+  - `max_ren_us`: p50 **`144.0 µs`** / p95 **`339.0 µs`** / p99 **`573.2 µs`** (`474.4 µs` excl. `t = 10 s`) / max **`2,795 µs`**
+- **Independent `IAudioClock` Drift:** at `t = 7200 s`, `cap = +0.018 ppm`, `ren = +0.837 ppm`, `drift = -0.819 ppm` (steady-state `t >= 600 s` Realtek render median **`+0.853 ppm`**, range **`+0.559..+1.283 ppm`**).
+- **Live Hardware Fault-Injection Proof:** Verified both offline (`auralyze_bridge --self-test-faults`) and live on Windows WASAPI (`--fault-inject-stall-ms 250`): under a `250 ms` render stall, real hardware counters tripped non-zero (`ren_starve=1`, `ring_or=11`, `drift=+58037.08 ppm`) and recovered cleanly with zero cascading xruns.
 
 ### DSP Modules
 1. **Cytomic 64-bit TPT State-Variable Filter (`TptSvf`)** — Topology-preserving linear trapezoidal integration in IEEE-754 double precision supporting Bell, Low/High Shelf, Low/High Pass, Notch, BandPass, and AllPass topologies, verified within `< 0.01 dB` of analytical RBJ transfer functions.
 2. **32-Band Stereo Parametric EQ (`ParametricEq`)** — Lock-free SPSC parameter updates, exponential frequency/Q/gain smoothing, zero-trig steady state, and click-free bypass crossfade (Headphone AutoEQ stage + Personal EQ stage).
 3. **Zero-Alloc AutoEQ Parser (`parse_autoeq_text`)** — Locale-independent parser for EqualizerAPO / AutoEQ profiles (`Preamp`, `Filter N: ON/OFF ...`) handling UTF-8 BOM, CRLF, comments, and up to 32 bands without allocating memory.
 4. **Clean-Room TPT Bauer Crossfeed (`Crossfeed`)** — Complementary 64-bit 1-pole TPT crossfeed on `(L - R)` with `Subtle`, `Medium`, and `Strong` presets while remaining bit-exact transparent on mono signals.
-5. **Sample-Peak Lookahead Limiter (`LookaheadLimiter`)** — Circular O(1) amortized monotonic min-deque envelope with boxcar smoothing aligned to the audio delay line, enforcing strict sample-peak ceilings. Inter-sample true peaks require ~1 dB DAC headroom or future 4x oversampling.
+5. **Sample-Peak Lookahead Limiter (`LookaheadLimiter`)** — Circular O(1) amortized monotonic min-deque envelope with boxcar smoothing aligned to the audio delay line, enforcing strict sample-peak ceilings **after** the loudness-matched A/B mix. Inter-sample true peaks require ~1 dB DAC headroom or future 4x oversampling.
 6. **Loudness-Matched A/B & Personal Sound Calibrator** — Latency-aligned dry/wet RMS loudness matching plus a multi-axis perceptual calibrator (`sub_bass_db`, `warmth_db`, `presence_db`, `air_db`, crossfeed, loudness compensation) and exact binomial blind A/B testing (`PreferenceCalibrator`, `BlindAbSession`).
 
 ## Download & Quick Start
 
 ### Option A — Portable Windows x64 Release
 Download the latest prebuilt Windows x64 suite (Studio, Bridge, CLI, CLAP/VST3/Standalone plugins, and C11 OEM SDK) from:
-- **[Latest Release (`auralyze-v2.1.1-win64.zip`)](https://github.com/AnantSharmaDev768/auralyze-v2/releases/latest)**
+- **[GitHub Releases](https://github.com/AnantSharmaDev768/auralyze-v2/releases/latest)**
 
 Unzip and run `auralyze_studio.exe` for standalone playback, or follow the 4-step VB-Cable setup below to process all Windows desktop audio system-wide.
 
@@ -109,30 +125,34 @@ To skip optional host targets, toggle CMake options such as `-DAURALYZE_BUILD_CL
 ## Interactive Studio & System-Wide Bridge
 
 ### Auralyze Studio (`hosts/studio/auralyze_studio.exe`)
-- **Interactive 8-Band Parametric EQ Canvas**: Drag nodes directly on the log-frequency plot (left-drag frequency/gain, right-click enable/disable, scroll wheel Q-factor) alongside an AutoEQ `.txt` loader and editor.
-- **Native Win32 File Dialogs & Drag-and-Drop**: Pick `.wav` / `.mp3` / `.flac` audio tracks or AutoEQ `.txt` profiles via native Windows Open File dialogs (`comdlg32`) or drag-and-drop directly onto the Studio window.
-- **2048-Point Lock-Free FFT Spectrum Analyzer**: Audio-thread samples stream through a lock-free `SpscQueue` (or directly from the live WASAPI bridge) to a Hann-windowed 2048-point FFT overlaid behind the EQ curve, paired with peak input/output meters, limiter gain-reduction meters, and dry/wet RMS readouts.
-- **10-Step Personal Sound Wizard**: Guided A/B preference calibration across sub-bass, warmth, presence, air, crossfeed, and loudness compensation, applying the personalized profile while preserving the loaded headphone AutoEQ stage.
-- **8-Trial Blind Loudness-Matched A/B Test**: Randomized X/Y blind comparison with loudness matching enabled and exact one-sided binomial `p`-value statistical evaluation.
-- **System-Wide Sync & Live Bridge FFT**: Toggle **System-Wide Sync** in the top strip to publish live EQ, AutoEQ, crossfeed, bypass, and limiter changes over wait-free shared memory (`Local\AuralyzeV2ControlV4`), display live bridge telemetry (`[Bridge Live]` or `[Bridge Live - Read Only]` when a second Studio instance attaches), and stream post-processed system audio into Studio's 2048-pt FFT spectrum analyzer.
+- **Low-Overhead GUI (`v2.1.2`):** 60 FPS software frame pacer paired with `glfwSwapInterval(1)`, `GLFW_ICONIFIED` idle sleep, cached EQ/spectrum curves, single per-frame IPC sample-rate read, and `/SUBSYSTEM:WINDOWS` (no console window): **0%–3.6% CPU** visible with live 2048-pt FFT, **<0.5% CPU** minimized, **~49 MB RAM**.
+- **Interactive 8-Band Parametric EQ Canvas:** Drag nodes directly on the log-frequency plot (left-drag frequency/gain, right-click enable/disable, scroll wheel Q-factor) alongside an AutoEQ `.txt` loader/editor (empty/cleared text resets the bridge to flat unity response).
+- **Native Win32 File Dialogs & Drag-and-Drop:** Pick `.wav` / `.mp3` / `.flac` audio tracks or AutoEQ `.txt` profiles via native Windows Open File dialogs (`comdlg32`) or drag-and-drop directly onto the Studio window.
+- **2048-Point Lock-Free FFT Spectrum Analyzer:** Audio-thread samples stream through a lock-free `SpscQueue` (or directly from the live WASAPI bridge drop-on-full ring) to a Hann-windowed 2048-point radix-2 FFT overlaid behind the EQ curve.
+- **10-Step Personal Sound Wizard & 8-Trial Blind A/B Test:** Guided preference calibration across sub-bass, warmth, presence, air, crossfeed, and loudness compensation, plus randomized X/Y blind loudness-matched A/B testing with exact one-sided binomial `p`-value scoring.
+- **System-Wide Sync & Single-Consumer Enforcement:** Shared-memory IPC `Local\AuralyzeV2ControlV5` (`AUR3`) with crash-safe packed `TripleBuffer<T>`, single-writer Studio lock (`Local\AuralyzeV2StudioWriterMutex`), and strict non-writer read-only mode (`[Bridge Live - Read Only]`, never calling `consume()` on the SPSC audio/telemetry ring).
 
-### System-Wide WASAPI Bridge (`hosts/bridge/auralyze_bridge.exe`)
-- **Wait-Free UB-Free Triple-Buffer & Audio Ring IPC (`SharedControlChannel`)**: Transfers `ControlPayload` (Studio → Bridge) and `TelemetrySnapshot` (Bridge → Studio) using cache-line-isolated, wait-free O(1) `TripleBuffer<T>` slots (`Local\AuralyzeV2ControlV4`), guarded on open/create by an init sentinel (`init_state == 2u`, `Local\AuralyzeV2InitMutex`) and non-blocking single-writer Studio lock (`Local\AuralyzeV2StudioWriterMutex`), alongside an 8192-sample power-of-two SPSC ring buffer for live post-processed mono FFT audio.
-- **Digital Output Sanitizer and Amplitude Guard**: Sanitizes incoming control payloads (`sanitize_control_payload`: preamp `[-24, 12] dB`, frequency `[20, 20000] Hz`, Q `[0.1, 20]`, gain `[-24, 24] dB`, ceiling `[-12, -0.1] dB`, release `[5, 500] ms`, crossfeed preset bounds) and clamps/zeros output buffers before WASAPI render (`sanitize_output_block`, resetting the engine if any `NaN`/`Inf` is caught).
-- **Pure-C11 DSP Execution via `auralyze_c.dll`**: The WASAPI duplex audio callback reads capture frames, polls triple-buffer updates, invokes `auralyze_process_f32_interleaved(...)` inside `auralyze_c.dll`, and writes processed stereo frames directly to the output playback device.
-- **Soak Diagnostics (`--soak`)**: Tracks lock-free `std::atomic<uint64_t>` callback counters (`callbacks_total`, `capture_frames_total`, `render_frames_total`, `underrun_count`, `overrun_count`, `max_callback_us`, `last_control_seq`) and reports periodic clock-drift telemetry to stdout and optional CSV (`--soak-log`).
-- **CLI Usage**:
+### Native System-Wide WASAPI Bridge (`hosts/bridge/auralyze_bridge.exe`)
+- **Native Win32 WASAPI Duplex Engine:** Direct `IMMDeviceEnumerator` + `IAudioClient` + `IAudioCaptureClient` + `IAudioRenderClient` + `IAudioClock` with independent capture/render threads registered under **MMCSS `"Pro Audio"`** (`AvSetMmThreadCharacteristicsW`), zero new third-party dependencies (`ole32`, `uuid`, `mmdevapi`, `avrt`).
+- **Crash-Safe IPC & Off-RT AutoEQ Parsing:** Uses `Local\AuralyzeV2ControlV5` (`AUR3`) with a single-word packed `TripleBuffer<T>` (eliminating crash-aliasing across `WAIT_ABANDONED` reattach) and a strict drop-on-full 8192-sample SPSC FFT audio ring. AutoEQ profiles are parsed **off the audio thread** on the Studio UI side into a trivially copyable 32-band POD array; clearing AutoEQ resets the bridge to flat unity response.
+- **Digital Output Sanitizer and Amplitude Guard:** Sanitizes incoming control payloads (`sanitize_control_payload`) and clamps/zeros output buffers before WASAPI render (`sanitize_output_block`, resetting the engine if any `NaN`/`Inf` is caught).
+- **Device-Level Soak Telemetry (`--soak`):** Independently records `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` (ignoring the MSDN first startup packet), `AUDCLNT_BUFFERFLAGS_SILENT` (pushing explicit zeros without reading `pData`), hardware `GetCurrentPadding() == 0` render starvation, bridge ring underruns/overruns, per-thread callback peak durations, and independent `IAudioClock::GetPosition` drift in ppm.
+- **CLI Usage:**
   - `auralyze_bridge --list` — List available WASAPI capture (`--in`) and playback (`--out`) devices.
-  - `auralyze_bridge --self-test` — Verify triple-buffer IPC and `auralyze_c.dll` sample-peak limiting offline.
-  - `auralyze_bridge --in "<capture>" --out "<playback>" [--sr 48000] [--period-ms 20] [--soak] [--soak-interval 10] [--soak-log soak.csv]` — Run the live WASAPI duplex bridge with optional drift logging.
+  - `auralyze_bridge --self-test` — Verify IPC and `auralyze_c.dll` sample-peak limiting offline.
+  - `auralyze_bridge --self-test-faults` — Run deterministic fault-injection verification for all soak counters and `±50 ppm` drift estimation.
+  - `auralyze_bridge --in "<capture>" --out "<playback>" [--sr 48000] [--period-ms 20] [--soak] [--soak-interval 10] [--soak-log soak.csv] [--fault-inject-stall-ms <N>]` — Run the live native WASAPI duplex bridge.
 
 ### 4-Step VB-Cable System-Wide Windows Setup
-Route all Windows desktop audio (browsers, Spotify, games, media players) through Auralyze v2 in real time:
-
 1. **Install VB-Audio Virtual Cable** (from VB-Audio) so Windows exposes `CABLE Input` (playback) and `CABLE Output` (capture).
-2. **Set Windows Default Output to `CABLE Input`**: Open Windows Sound settings and select **CABLE Input (VB-Audio Virtual Cable)** as your default output device (48 kHz stereo recommended).
-3. **Launch the Bridge & Studio**: Run `Launch_Auralyze_SystemWide.bat` (or run `auralyze_bridge.exe --in "CABLE Output" --out "<Your Headphones>" --period-ms 20` alongside `auralyze_studio.exe`). Optionally pass your headphone device substring as an argument: `Launch_Auralyze_SystemWide.bat "HD 650"`.
-4. **Enable System-Wide Sync in Studio**: Check **System-Wide Sync** in Auralyze Studio's top bar, verify the status reads **`[Bridge Live]`**, and adjust your AutoEQ, personal EQ, crossfeed, and limiter in real time across all system audio.
+2. **Set Windows Default Output to `CABLE Input`** (48 kHz stereo recommended).
+3. **Launch the Bridge & Studio:** Run `auralyze_bridge.exe --in "CABLE Output" --out "<Your Headphones>" --period-ms 20` alongside `auralyze_studio.exe` (or `Launch_Auralyze_SystemWide.bat "<Your Headphones>"`).
+4. **Enable System-Wide Sync in Studio:** Check **System-Wide Sync**, verify `[Bridge Live]`, and tune AutoEQ, personal EQ, crossfeed, and limiter in real time across all desktop audio.
+
+## Known Limitations
+- **Shared-mode WASAPI only:** Exclusive-mode WASAPI is not yet implemented.
+- **Windows-only system-wide bridge:** The native WASAPI duplex bridge targets Windows; `/core` and `auralyze_c` are cross-platform (verified on Linux Clang ASan/UBSan + TSan).
+- **No ASRC resampler yet:** Asynchronous sample-rate conversion for independent-crystal Bluetooth/USB clock pairs is planned for `v3.0`.
 
 ## Built Targets (`build/win-msvc-release/`)
 
@@ -141,11 +161,11 @@ Route all Windows desktop audio (browsers, Spotify, games, media players) throug
 | `auralyze_core.lib` | `core/auralyze_core.lib` | Zero-dependency C++20 static DSP library |
 | `auralyze_c.dll` | `core/auralyze_c.dll` | Pure-C11 shared ABI SDK (+ `core/auralyze_c.lib`) |
 | `auralyze_cli.exe` | `hosts/cli/auralyze_cli.exe` | Offline WAV processor & DSP benchmark tool |
-| `auralyze_bridge.exe` | `hosts/bridge/auralyze_bridge.exe` | System-wide WASAPI duplex audio bridge |
+| `auralyze_bridge.exe` | `hosts/bridge/auralyze_bridge.exe` | Native Windows WASAPI duplex system-wide bridge |
 | `Auralyze DSP.clap` | `hosts/clap/CLAP/Auralyze DSP.clap` | Native CLAP audio plugin |
 | `Auralyze DSP.vst3` | `hosts/clap/Auralyze DSP.vst3` | Wrapped VST3 plugin via `clap-wrapper` |
 | `Auralyze DSP.exe` | `hosts/clap/Auralyze DSP.exe` | Standalone WASAPI plugin host |
-| `auralyze_studio.exe` | `hosts/studio/auralyze_studio.exe` | Interactive Dear ImGui Studio with live FFT, calibration & IPC sync |
+| `auralyze_studio.exe` | `hosts/studio/auralyze_studio.exe` | Interactive Dear ImGui Studio with 60 FPS pacing, live FFT & IPC sync |
 
 ## Documentation & Licensing
 

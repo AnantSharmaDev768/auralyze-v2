@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(auralyze
-    VERSION 2.1.0
+    VERSION 2.1.2
     LANGUAGES CXX C
 )
 

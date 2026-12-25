@@ -81,7 +81,7 @@ const char* auralyze_version_string(void) noexcept
 {
     try
     {
-        return "2.1.0";
+        return "2.1.2";
     }
     catch (...)
     {
