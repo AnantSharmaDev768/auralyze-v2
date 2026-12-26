@@ -166,7 +166,7 @@ To skip optional host targets, toggle CMake options such as `-DAURALYZE_BUILD_CL
 ## Known Limitations
 - **Shared-mode WASAPI only:** Exclusive-mode WASAPI is not yet implemented.
 - **Windows-only system-wide bridge:** The native WASAPI duplex bridge targets Windows; `/core` and `auralyze_c` are cross-platform (verified on Linux Clang ASan/UBSan + TSan).
-- **Sub-threshold render stalls:** Short render stalls below the trim threshold can leave up to about 20–30 ms of added latency until restart (continuous fill regulation is planned for the `v3.0` resampler).
+- **Sub-threshold render stalls:** Short render stalls below the trim threshold can leave up to about 20 ms of added latency until restart (continuous fill regulation is planned for the `v3.0` resampler).
 - **No ASRC resampler yet:** Asynchronous sample-rate conversion for independent-crystal Bluetooth/USB clock pairs is planned for `v3.0`.
 
 ## Built Targets (`build/win-msvc-release/`)
