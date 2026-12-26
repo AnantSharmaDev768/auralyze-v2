@@ -52,7 +52,7 @@ auralyze-v2/
 │   ├── clap/              # CLAP, VST3, and WASAPI standalone host (clap-wrapper)
 │   ├── bridge/            # Native Windows WASAPI duplex bridge, MMCSS "Pro Audio", IAudioClock & IPC
 │   └── studio/            # Interactive Desktop Studio (Dear ImGui + GLFW + miniaudio WASAPI)
-├── tests/                 # GoogleTest suite + RtZeroAllocTest + pure-C11 ABI + TSan IPC/soak tests (79/79)
+├── tests/                 # GoogleTest suite + RtZeroAllocTest + pure-C11 ABI + TSan IPC/soak tests (81/81)
 └── docs/                  # OEM/B2B SDK integration guide & live Studio preview
 ```
 
@@ -62,9 +62,9 @@ auralyze-v2/
 - **C11 ABI Firewall**: `auralyze_c` exports `auralyze_abi_version()` (`AURALYZE_C_ABI_VERSION = 0x00020102u`) and zero-parsing direct headphone EQ setters (`auralyze_set_headphone_preamp_db`, `auralyze_set_headphone_band`, `auralyze_clear_headphone_eq`). Audio `process()` paths are non-throwing (`noexcept`) by construction; `try / catch (...)` guards lifecycle/configuration boundaries returning `AURALYZE_ERR_INTERNAL`.
 - **Compiler Hygiene & Cross-Platform CI**: Built cleanly with `/W4 /WX` (MSVC) and `-Wall -Wextra -Wpedantic -Werror` (Clang/GCC). All third-party dependencies are pinned to immutable release tags or exact Git commit SHAs (zero floating `master`/`main` branches). All 3 GitHub Actions jobs (`windows-msvc-release`, `linux-clang-asan-ubsan`, and `linux-clang-tsan`) pass.
 
-## Verified Benchmarks & Hardware Soak (`v2.1.2`)
+## Verified Benchmarks & Hardware Soak (`v2.1.3`)
 
-All **79 / 79** CTest targets (`auralyze_tests`, `CliBenchSmokeTest`, `CApiPureC11Test`, `RtZeroAllocTest`, `BridgeSelfTest`, and `BridgeFaultInjectionTest`) pass on Windows MSVC Release under `/W4 /WX`.
+All **81 / 81** CTest targets (`auralyze_tests`, `CliBenchSmokeTest`, `CApiPureC11Test`, `RtZeroAllocTest`, `BridgeSelfTest`, and `BridgeFaultInjectionTest`) pass on Windows MSVC Release under `/W4 /WX`.
 
 ### DSP Throughput (`win-msvc-release`, `/O2 /W4 /WX`, 48 kHz Stereo)
 Measured on `Intel(R) Core(TM) i5-7300HQ CPU @ 2.50GHz`, Windows x64 (`block=128`, `duration=30 s`, single logical core, `1.0 s` warm-up excluded):
@@ -93,6 +93,19 @@ Measured with `auralyze_bridge.exe` (`v2.1.2`) routing `CABLE Output (VB-Audio V
   - `max_cap_us`: p50 **`33.0 µs`** / p95 **`113.5 µs`** / p99 **`171.8 µs`** / global max **`255 µs`**
   - `max_ren_us`: p50 **`144.0 µs`** / p95 **`339.0 µs`** / p99 **`573.2 µs`** (`474.4 µs` excl. `t = 10 s`) / global max **`2,795 µs`** (true worst-case render callback across the run)
 - **Live Hardware Fault-Injection Proof:** Verified both offline (`auralyze_bridge --self-test-faults`) and live on Windows WASAPI (`--fault-inject-stall-ms 250`): under a `250 ms` render stall, real hardware counters tripped non-zero (`ren_starve=1`, `ring_or=11`).
+
+#### `v2.1.3` Render-Thread Ring Trim & 41.8-Minute Soak Verification
+- **Lock-Free Ring Trim (`hosts/bridge`):** After pre-roll, if bridge ring fill exceeds `preroll + 2 × period` (using the active render device period), the render thread discards the oldest excess frames down to `preroll + frames_to_write` pre-pop (so post-pop fill returns cleanly to `preroll`) and applies a `5 ms` linear fade-in — zero allocations and zero locks on the real-time path. Logs `ring_fill`, `ring_trims`, and `ring_trimmed_frames` in both `[SOAK]` stdout and CSV.
+- **Verified Live Hardware Stall Tests (`v2.1.3`):**
+  - `250 ms` render stall: `ren_starve=1`, `ring_or=13`, `ring_trims=1`, `ring_trimmed=4352`, `ring_fill` returned to `1440` frames (`30 ms`) and held steady.
+  - `60 ms` render stall: `ren_starve=1`, `ring_or=0`, `ring_trims=1`, `ring_trimmed=960`, `ring_fill` returned to `1920` frames (`40 ms`) and held steady.
+- **Verified 41.8-Minute (`2,510 s`) `v2.1.3` Hardware Soak (`soak_30m_v213.csv`):**
+  - `251` consecutive `10 s` rows (`0` timestamp gaps), `251,007` capture callbacks / `251,007` render callbacks (`120.48M` frames).
+  - Fault counters: `cap_disc = 0`, `cap_silent = 0`, `ren_starve = 0`, `ring_underruns = 0`, `ring_overruns = 0`, `ring_trims = 0`, `ring_trimmed_frames = 0` (`0` false trims).
+  - `ring_fill`: steady at `1440–1920` frames (`min = 1440`, `p50 = 1440.0`, `max = 1920`).
+  - Callback latency (percentiles of `10 s` interval maxima, vs `10,000 µs` native engine period):
+    - `max_cap_us`: min **`19 µs`** / p50 **`29.0 µs`** / p95 **`104.0 µs`** / p99 **`144.0 µs`** / global max **`206 µs`** (`t = 50 s`)
+    - `max_ren_us`: min **`100 µs`** / p50 **`139.0 µs`** / p95 **`323.0 µs`** / p99 **`1,605.0 µs`** / global max **`2,093 µs`** (`t = 130 s`)
 
 ### DSP Modules
 1. **Cytomic 64-bit TPT State-Variable Filter (`TptSvf`)** — Topology-preserving linear trapezoidal integration in IEEE-754 double precision supporting Bell, Low/High Shelf, Low/High Pass, Notch, BandPass, and AllPass topologies, verified within `< 0.01 dB` of analytical RBJ transfer functions.
@@ -153,6 +166,7 @@ To skip optional host targets, toggle CMake options such as `-DAURALYZE_BUILD_CL
 ## Known Limitations
 - **Shared-mode WASAPI only:** Exclusive-mode WASAPI is not yet implemented.
 - **Windows-only system-wide bridge:** The native WASAPI duplex bridge targets Windows; `/core` and `auralyze_c` are cross-platform (verified on Linux Clang ASan/UBSan + TSan).
+- **Sub-threshold render stalls:** Short render stalls below the trim threshold can leave up to about 20–30 ms of added latency until restart (continuous fill regulation is planned for the `v3.0` resampler).
 - **No ASRC resampler yet:** Asynchronous sample-rate conversion for independent-crystal Bluetooth/USB clock pairs is planned for `v3.0`.
 
 ## Built Targets (`build/win-msvc-release/`)

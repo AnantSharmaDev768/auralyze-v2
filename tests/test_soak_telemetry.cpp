@@ -214,3 +214,79 @@ TEST(SoakTelemetryTest, ConcurrentCountersAndClockTripleBufferTSan)
     EXPECT_EQ(counters.capture_discontinuities.load(), 10u); // 500, 1000, ..., 5000 (first ignored)
     EXPECT_GT(counters.render_starvation_events.load(), 0u);
 }
+
+TEST(SoakTelemetryTest, RenderThreadTrimsExcessRingFillAndAppliesFadeIn)
+{
+    constexpr std::size_t kChannels = 2u;
+    constexpr std::size_t kRingCap = 8192u;
+    constexpr std::size_t kPrerollFrames = 1920u; // 40 ms @ 48 kHz
+    constexpr std::size_t kPeriodFrames = 480u;   // 10 ms @ 48 kHz
+    constexpr std::size_t kFadeFrames = 240u;     // 5 ms @ 48 kHz
+
+    auralyze::bridge::BridgePcmRing ring{};
+    ring.init(kRingCap, kChannels);
+
+    // Fill ring completely to 8192 frames with constant +1.0f so fade-in ramp is exact.
+    std::vector<float> full_input(kRingCap * kChannels, 1.0f);
+    ASSERT_EQ(ring.push(full_input.data(), kRingCap), 0u);
+    ASSERT_EQ(ring.available_read(), kRingCap);
+
+    auralyze::bridge::SoakCounters counters{};
+    auralyze::bridge::RingTrimState trim_state{};
+    trim_state.reset(kFadeFrames);
+
+    std::vector<float> out(kPeriodFrames * kChannels, 0.0f);
+    const std::size_t missing = auralyze::bridge::pop_with_trim_and_fade(
+        ring, out.data(), kPeriodFrames, kPrerollFrames, kPeriodFrames, true, trim_state, counters);
+    ASSERT_EQ(missing, 0u);
+
+    EXPECT_LE(ring.available_read(), kPrerollFrames)
+        << "Ring fill exceeded preroll after render step!";
+    EXPECT_GE(counters.ring_trims.load(), 1u)
+        << "Expected ring_trims >= 1 after excess ring fill!";
+    EXPECT_GT(counters.ring_trimmed_frames.load(), 0u)
+        << "Expected ring_trimmed_frames > 0 after trim!";
+
+    // Verify 5 ms linear fade-in ramp from 0.0 -> 1.0 across the first 240 frames.
+    EXPECT_NEAR(out[0], 0.0f, 1e-5f);
+    EXPECT_NEAR(out[(kFadeFrames / 2u) * kChannels], 0.5f, 1e-3f);
+    EXPECT_NEAR(out[kFadeFrames * kChannels], 1.0f, 1e-5f);
+    EXPECT_EQ(counters.current_ring_fill.load(), ring.available_read());
+}
+
+TEST(SoakTelemetryTest, StarvedRenderTrimPreservesPrerollJitterMargin)
+{
+    constexpr std::size_t kChannels = 2u;
+    constexpr std::size_t kRingCap = 8192u;
+    constexpr std::size_t kPrerollFrames = 1920u; // 40 ms @ 48 kHz
+    constexpr std::size_t kPeriodFrames = 480u;   // 10 ms @ 48 kHz
+    constexpr std::size_t kStarvedWrite = 1920u;  // full 40 ms buffer after 250 ms stall
+    constexpr std::size_t kFadeFrames = 240u;     // 5 ms @ 48 kHz
+
+    auralyze::bridge::BridgePcmRing ring{};
+    ring.init(kRingCap, kChannels);
+
+    std::vector<float> full_input(kRingCap * kChannels, 1.0f);
+    ASSERT_EQ(ring.push(full_input.data(), kRingCap), 0u);
+    ASSERT_EQ(ring.available_read(), kRingCap);
+
+    auralyze::bridge::SoakCounters counters{};
+    auralyze::bridge::RingTrimState trim_state{};
+    trim_state.reset(kFadeFrames);
+
+    std::vector<float> out(kStarvedWrite * kChannels, 0.0f);
+    const std::size_t missing = auralyze::bridge::pop_with_trim_and_fade(
+        ring, out.data(), kStarvedWrite, kPrerollFrames, kPeriodFrames, true, trim_state, counters);
+    ASSERT_EQ(missing, 0u);
+
+    EXPECT_EQ(ring.available_read(), kPrerollFrames)
+        << "Post-pop ring fill must remain at preroll (1920), not drop to 0!";
+    EXPECT_EQ(counters.ring_trims.load(), 1u);
+    EXPECT_EQ(counters.ring_trimmed_frames.load(), 4352u);
+    EXPECT_EQ(counters.current_ring_fill.load(), kPrerollFrames);
+
+    // Verify 5 ms linear fade-in ramp from 0.0 -> 1.0.
+    EXPECT_NEAR(out[0], 0.0f, 1e-5f);
+    EXPECT_NEAR(out[(kFadeFrames / 2u) * kChannels], 0.5f, 1e-3f);
+    EXPECT_NEAR(out[kFadeFrames * kChannels], 1.0f, 1e-5f);
+}

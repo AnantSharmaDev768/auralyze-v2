@@ -421,9 +421,11 @@ struct WasapiDuplexEngine::Impl
     UINT32 render_buffer_frames{0};
     std::uint32_t period_ms{20};
     std::uint32_t preroll_frames{0};
+    std::size_t active_render_period_frames{480u};
     std::uint32_t fault_inject_stall_ms{0};
 
     BridgePcmRing bridge_ring{};
+    RingTrimState trim_state{};
     std::vector<float> render_scratch{}; // pre-allocated before threads start
 
     RenderProcessFn process_fn{nullptr};
@@ -598,6 +600,12 @@ struct WasapiDuplexEngine::Impl
             if (!preroll_done)
             {
                 std::memset(out_f32, 0, frames * 2u * sizeof(float));
+                if (counters != nullptr)
+                {
+                    counters->current_ring_fill.store(
+                        static_cast<std::uint64_t>(bridge_ring.available_read()),
+                        std::memory_order_relaxed);
+                }
             }
             else
             {
@@ -606,7 +614,22 @@ struct WasapiDuplexEngine::Impl
                 while (offset < frames)
                 {
                     const std::size_t chunk = std::min(frames - offset, scratch_max_frames);
-                    missing_frames += bridge_ring.pop(render_scratch.data(), chunk);
+                    if (counters != nullptr)
+                    {
+                        missing_frames += pop_with_trim_and_fade(
+                            bridge_ring,
+                            render_scratch.data(),
+                            chunk,
+                            static_cast<std::size_t>(preroll_frames),
+                            active_render_period_frames,
+                            preroll_done,
+                            trim_state,
+                            *counters);
+                    }
+                    else
+                    {
+                        missing_frames += bridge_ring.pop(render_scratch.data(), chunk);
+                    }
                     if (process_fn != nullptr)
                     {
                         process_fn(render_scratch.data(), chunk, user_data);
@@ -925,6 +948,12 @@ bool WasapiDuplexEngine::start(const WasapiDuplexConfig& config,
     impl->period_ms = config.period_ms;
     impl->preroll_frames = static_cast<std::uint32_t>(
         std::max<std::size_t>(period_frames * 2u, impl->render_buffer_frames / 2u));
+    const std::size_t native_ren_period_frames = static_cast<std::size_t>(
+        (static_cast<std::uint64_t>(config.sample_rate) *
+         static_cast<std::uint64_t>(std::max<REFERENCE_TIME>(10000LL, ren_default_hns))) /
+        10000000ULL);
+    impl->active_render_period_frames = std::max<std::size_t>(1u, native_ren_period_frames);
+    impl->trim_state.reset((static_cast<std::size_t>(config.sample_rate) * 5u) / 1000u);
     impl->fault_inject_stall_ms = config.fault_inject_stall_ms;
 
     impl->process_fn = process_fn;

@@ -310,6 +310,27 @@ public:
         return missing;
     }
 
+    // Single-consumer only: discards up to frames_to_discard oldest frames without copying.
+    // Returns exact number of discarded frames.
+    [[nodiscard]] std::size_t discard_oldest(std::size_t frames_to_discard) noexcept
+    {
+        if (frames_to_discard == 0u || capacity_frames_ == 0u)
+        {
+            return 0u;
+        }
+
+        const std::uint32_t r = read_idx_.value.load(std::memory_order_relaxed);
+        const std::uint32_t w = write_idx_.value.load(std::memory_order_acquire);
+        const std::size_t avail = static_cast<std::size_t>(w - r);
+        const std::size_t to_discard = std::min(frames_to_discard, avail);
+        if (to_discard > 0u)
+        {
+            read_idx_.value.store(r + static_cast<std::uint32_t>(to_discard),
+                                  std::memory_order_release);
+        }
+        return to_discard;
+    }
+
 private:
     std::size_t channels_{2u};
     std::size_t capacity_frames_{0u};
@@ -333,6 +354,9 @@ struct SoakCounters
     std::atomic<std::uint64_t> render_starvation_events{0};
     std::atomic<std::uint64_t> bridge_ring_underruns{0};
     std::atomic<std::uint64_t> bridge_ring_overruns{0};
+    std::atomic<std::uint64_t> ring_trims{0};
+    std::atomic<std::uint64_t> ring_trimmed_frames{0};
+    std::atomic<std::uint64_t> current_ring_fill{0};
     std::atomic<std::uint64_t> max_capture_cb_us{0};
     std::atomic<std::uint64_t> max_render_cb_us{0};
     std::atomic<std::uint64_t> last_control_seq{0};
@@ -391,6 +415,74 @@ inline void record_render_tick(SoakCounters& counters,
     {
         counters.bridge_ring_underruns.fetch_add(1u, std::memory_order_relaxed);
     }
+}
+
+struct RingTrimState
+{
+    std::size_t fade_in_total_frames{240u}; // 5 ms at 48 kHz
+    std::size_t fade_in_pos{240u};          // >= fade_in_total_frames when idle
+
+    void reset(std::size_t fade_frames) noexcept
+    {
+        fade_in_total_frames = std::max<std::size_t>(1u, fade_frames);
+        fade_in_pos = fade_in_total_frames;
+    }
+};
+
+// Single-consumer render pop with excess-fill trim and 5 ms linear fade-in.
+// Strict zero allocations and zero locks on the real-time audio path.
+[[nodiscard]] inline std::size_t pop_with_trim_and_fade(BridgePcmRing& ring,
+                                                        float* out_interleaved,
+                                                        std::size_t frames,
+                                                        std::size_t preroll_frames,
+                                                        std::size_t period_frames,
+                                                        bool preroll_done,
+                                                        RingTrimState& trim_state,
+                                                        SoakCounters& counters) noexcept
+{
+    if (preroll_done)
+    {
+        const std::size_t threshold = preroll_frames + 2u * period_frames;
+        const std::size_t keep_frames = preroll_frames + frames;
+        const std::size_t avail = ring.available_read();
+        if (avail > threshold && avail > keep_frames)
+        {
+            const std::size_t excess = avail - keep_frames;
+            const std::size_t trimmed = ring.discard_oldest(excess);
+            if (trimmed > 0u)
+            {
+                counters.ring_trims.fetch_add(1u, std::memory_order_relaxed);
+                counters.ring_trimmed_frames.fetch_add(
+                    static_cast<std::uint64_t>(trimmed), std::memory_order_relaxed);
+                trim_state.fade_in_pos = 0u;
+            }
+        }
+    }
+
+    const std::size_t missing = ring.pop(out_interleaved, frames);
+
+    if (out_interleaved != nullptr &&
+        trim_state.fade_in_total_frames > 0u &&
+        trim_state.fade_in_pos < trim_state.fade_in_total_frames)
+    {
+        const std::size_t ch = ring.channels();
+        const float inv_total = 1.0f / static_cast<float>(trim_state.fade_in_total_frames);
+        for (std::size_t i = 0u;
+             i < frames && trim_state.fade_in_pos < trim_state.fade_in_total_frames;
+             ++i, ++trim_state.fade_in_pos)
+        {
+            const float gain = static_cast<float>(trim_state.fade_in_pos) * inv_total;
+            float* frame_ptr = out_interleaved + i * ch;
+            for (std::size_t c = 0u; c < ch; ++c)
+            {
+                frame_ptr[c] *= gain;
+            }
+        }
+    }
+
+    counters.current_ring_fill.store(static_cast<std::uint64_t>(ring.available_read()),
+                                     std::memory_order_relaxed);
+    return missing;
 }
 
 } // namespace auralyze::bridge

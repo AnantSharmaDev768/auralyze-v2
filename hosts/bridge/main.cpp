@@ -643,6 +643,7 @@ int main(int argc, char** argv)
                 soak_csv,
                 "elapsed_s,cap_cb,ren_cb,cap_frames,ren_frames,cap_ppm,ren_ppm,drift_ppm,"
                 "cap_disc,cap_silent,ren_starve,ring_underruns,ring_overruns,"
+                "ring_fill,ring_trims,ring_trimmed_frames,"
                 "max_cap_us,max_ren_us,control_seq\n");
             std::fflush(soak_csv);
         }
@@ -693,6 +694,12 @@ int main(int argc, char** argv)
                     state.counters.bridge_ring_underruns.load(std::memory_order_relaxed);
                 const std::uint64_t ring_overruns =
                     state.counters.bridge_ring_overruns.load(std::memory_order_relaxed);
+                const std::uint64_t ring_fill =
+                    state.counters.current_ring_fill.load(std::memory_order_relaxed);
+                const std::uint64_t ring_trims =
+                    state.counters.ring_trims.load(std::memory_order_relaxed);
+                const std::uint64_t ring_trimmed_frames =
+                    state.counters.ring_trimmed_frames.load(std::memory_order_relaxed);
                 const std::uint64_t max_cap_us =
                     state.counters.max_capture_cb_us.exchange(0, std::memory_order_relaxed);
                 const std::uint64_t max_ren_us =
@@ -706,7 +713,8 @@ int main(int argc, char** argv)
                     "[SOAK t=%llus] cap_cb=%llu ren_cb=%llu cap_frames=%llu ren_frames=%llu "
                     "drift=%+.2fppm (cap=%+.2f ren=%+.2f%s) "
                     "cap_disc=%llu cap_silent=%llu ren_starve=%llu "
-                    "ring_ur=%llu ring_or=%llu max_cap_us=%llu max_ren_us=%llu\n",
+                    "ring_ur=%llu ring_or=%llu ring_fill=%llu ring_trims=%llu ring_trimmed=%llu "
+                    "max_cap_us=%llu max_ren_us=%llu\n",
                     elapsed_s,
                     static_cast<unsigned long long>(cap_cb),
                     static_cast<unsigned long long>(ren_cb),
@@ -721,6 +729,9 @@ int main(int argc, char** argv)
                     static_cast<unsigned long long>(ren_starve),
                     static_cast<unsigned long long>(ring_underruns),
                     static_cast<unsigned long long>(ring_overruns),
+                    static_cast<unsigned long long>(ring_fill),
+                    static_cast<unsigned long long>(ring_trims),
+                    static_cast<unsigned long long>(ring_trimmed_frames),
                     static_cast<unsigned long long>(max_cap_us),
                     static_cast<unsigned long long>(max_ren_us));
                 std::fflush(stdout);
@@ -729,7 +740,7 @@ int main(int argc, char** argv)
                 {
                     std::fprintf(
                         soak_csv,
-                        "%llu,%llu,%llu,%llu,%llu,%.3f,%.3f,%.3f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                        "%llu,%llu,%llu,%llu,%llu,%.3f,%.3f,%.3f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
                         elapsed_s,
                         static_cast<unsigned long long>(cap_cb),
                         static_cast<unsigned long long>(ren_cb),
@@ -743,6 +754,9 @@ int main(int argc, char** argv)
                         static_cast<unsigned long long>(ren_starve),
                         static_cast<unsigned long long>(ring_underruns),
                         static_cast<unsigned long long>(ring_overruns),
+                        static_cast<unsigned long long>(ring_fill),
+                        static_cast<unsigned long long>(ring_trims),
+                        static_cast<unsigned long long>(ring_trimmed_frames),
                         static_cast<unsigned long long>(max_cap_us),
                         static_cast<unsigned long long>(max_ren_us),
                         static_cast<unsigned long long>(ctrl_seq));
